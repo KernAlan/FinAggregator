@@ -1,4 +1,6 @@
 import datetime
+import time
+import random
 import pandas as pd
 import yfinance as yf
 from fredapi import Fred
@@ -13,6 +15,30 @@ from dotenv import load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
+
+# Optional HTTP caching to reduce repeat hits
+try:
+    import requests_cache  # type: ignore
+    cache_backend = os.getenv("YF_CACHE_BACKEND", "sqlite")
+    cache_expire = int(os.getenv("YF_CACHE_EXPIRE_SECONDS", "1800"))  # 30 minutes default
+    requests_cache.install_cache(
+        cache_name=os.getenv("YF_CACHE_NAME", "yf_cache"),
+        backend=cache_backend,
+        expire_after=cache_expire,
+    )
+    print(f"requests-cache enabled (backend={cache_backend}, expire={cache_expire}s)")
+except Exception:
+    pass
+
+# Shared session for yfinance requests
+YF_SESSION = requests.Session()
+YF_SESSION.headers.update({
+    "User-Agent": os.getenv(
+        "YF_USER_AGENT",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/123.0 Safari/537.36",
+    )
+})
 
 # ----------------------------
 # Configuration & API Setup
@@ -338,14 +364,272 @@ key_assets = {
     "Ethereum": "ETH-USD",
 }
 
-def get_yfinance_data(ticker, start_date, end_date, interval="1d"):
-    """Retrieve historical data from yfinance for the given ticker."""
-    try:
-        data = yf.download(ticker, start=start_date, end=end_date, interval=interval)
-        return data
-    except Exception as e:
-        print(f"Error fetching {ticker}: {e}")
-        return pd.DataFrame()
+# Minimal mode assets (lower Yahoo load, still informative)
+minimal_assets = {
+    # Core equity exposures via ETFs (avoid caret indices)
+    "S&P 500 ETF": "SPY",
+    "Nasdaq 100 ETF": "QQQ",
+    "Russell 2000 ETF": "IWM",
+    # Defensive / macro overlays
+    "US Core Bonds": "BND",  # or AGG
+    "High Yield Credit": "HYG",
+    "US Dollar Index": "UUP",
+    "Gold": "GLD",
+    # Optional diversifier / sentiment
+    "Bitcoin": "BTC-USD",
+}
+
+# Minimal mode config (env overrides allowed)
+def is_minimal_mode() -> bool:
+    return os.getenv("MINIMAL_MODE", "1").strip() not in ("0", "false", "False")
+
+MINIMAL_INTERVAL = os.getenv("YF_MINIMAL_INTERVAL", "1wk")
+MINIMAL_PERIOD = os.getenv("YF_MINIMAL_PERIOD", "3y")
+
+# Lookbacks for weekly data (number of bars, not days)
+weekly_lookbacks = {
+    "daily": 1,      # 1 bar ~ 1 week
+    "weekly": 4,     # ~1 month
+    "monthly": 12,   # ~3 months
+    "quarterly": 26, # ~6 months
+    "yearly": 52,    # ~1 year
+}
+
+def get_yfinance_data(
+    ticker,
+    start_date=None,
+    end_date=None,
+    interval="1d",
+    period=None,
+    max_retries=5,
+    backoff_factor=1.5,
+    base_sleep=None,
+):
+    """Retrieve historical data from yfinance with retry/backoff.
+
+    Supports either `start_date`/`end_date` or `period`.
+    """
+    # Per-call base sleep (throttle) from env with sensible default
+    if base_sleep is None:
+        try:
+            base_sleep = float(os.getenv("YF_SLEEP_SECONDS", "0.5"))
+        except Exception:
+            base_sleep = 0.5
+
+    def _is_rate_limited(err: Exception) -> bool:
+        msg = str(err).lower()
+        return (
+            "too many requests" in msg
+            or "rate" in msg and "limit" in msg
+            or "429" in msg
+        )
+
+    last_err = None
+    tried_period_fallback = False
+    for attempt in range(max_retries):
+        try:
+            # Small base delay before each attempt to be nice to the API
+            if base_sleep > 0:
+                time.sleep(base_sleep)
+
+            kwargs = {
+                "interval": interval,
+                "progress": False,
+                "threads": False,
+                "auto_adjust": False,
+                "session": YF_SESSION,
+            }
+            if period is not None:
+                kwargs["period"] = period
+            else:
+                kwargs["start"] = start_date
+                kwargs["end"] = end_date
+
+            data = yf.download(ticker, **kwargs)
+            # If we got data, return it
+            if isinstance(data, pd.DataFrame) and not data.empty:
+                return data
+
+            # Empty response – wait and retry a couple of times
+            last_err = RuntimeError(f"Empty data for {ticker} (attempt {attempt+1}/{max_retries})")
+            # Fall through to backoff below
+        except Exception as e:
+            last_err = e
+            if not _is_rate_limited(e):
+                # Not a rate limit issue – don't spin
+                print(f"Error fetching {ticker}: {e}")
+                break
+
+        # Exponential backoff with jitter
+        sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
+        # Cap backoff to something reasonable
+        sleep_seconds = min(sleep_seconds, 30)
+        print(f"yfinance backoff for {ticker}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})")
+        time.sleep(sleep_seconds)
+
+    # If we exhausted retries, report and return empty
+    if last_err is not None:
+        print(f"Failed to fetch {ticker} after {max_retries} attempts: {last_err}")
+        # Fallback: try period-based request if we were using dates
+        if period is None and not tried_period_fallback:
+            tried_period_fallback = True
+            # Estimate period from date span (default to 5y)
+            fallback_period = os.getenv("YF_FALLBACK_PERIOD", "5y")
+            print(f"Retrying {ticker} with period={fallback_period} fallback")
+            return get_yfinance_data(
+                ticker,
+                start_date=None,
+                end_date=None,
+                interval=interval,
+                period=fallback_period,
+                max_retries=max_retries,
+                backoff_factor=backoff_factor,
+                base_sleep=base_sleep,
+            )
+    return pd.DataFrame()
+
+
+def get_yfinance_bulk(
+    tickers,
+    start_date=None,
+    end_date=None,
+    interval="1d",
+    period=None,
+    max_retries=5,
+    backoff_factor=1.5,
+    base_sleep=None,
+    batch_size=None,
+):
+    """Download multiple tickers in one call (or small batches) with retry/backoff.
+
+    Returns dict[ticker] -> DataFrame.
+    """
+    if not tickers:
+        return {}
+
+    # Determine throttle and batching
+    if base_sleep is None:
+        try:
+            base_sleep = float(os.getenv("YF_SLEEP_SECONDS", "0.5"))
+        except Exception:
+            base_sleep = 0.5
+
+    if batch_size is None:
+        try:
+            batch_size = int(os.getenv("YF_BATCH_SIZE", "50"))
+        except Exception:
+            batch_size = 50
+
+    def _chunks(lst, n):
+        for i in range(0, len(lst), n):
+            yield lst[i : i + n]
+
+    all_data = {}
+
+    for group in _chunks(list(tickers), max(1, batch_size)):
+        last_err = None
+        tried_period_fallback = False
+        for attempt in range(max_retries):
+            try:
+                if base_sleep > 0:
+                    time.sleep(base_sleep)
+
+                kwargs = {
+                    "interval": interval,
+                    "progress": False,
+                    "threads": False,
+                    "group_by": "ticker",
+                    "auto_adjust": False,
+                    "session": YF_SESSION,
+                }
+                if period is not None:
+                    kwargs["period"] = period
+                else:
+                    kwargs["start"] = start_date
+                    kwargs["end"] = end_date
+
+                df = yf.download(group, **kwargs)
+
+                # Normalize to a MultiIndex on columns (Ticker -> Fields)
+                # yfinance with group_by='ticker' returns columns as a column index level 0: ticker
+                # When only 1 ticker in group, it may return a simple DataFrame; handle both
+                if isinstance(df, pd.DataFrame) and not df.empty:
+                    if isinstance(df.columns, pd.MultiIndex):
+                        # Multi-ticker case
+                        for t in group:
+                            if t in df.columns.get_level_values(0):
+                                sub = df[t].dropna(how="all")
+                                if not sub.empty:
+                                    all_data[t] = sub
+                    else:
+                        # Single-ticker case
+                        t = group[0]
+                        all_data[t] = df.dropna(how="all")
+                    break  # success for this group
+
+                last_err = RuntimeError(
+                    f"Empty bulk data for {','.join(group)} (attempt {attempt+1}/{max_retries})"
+                )
+            except Exception as e:
+                last_err = e
+
+            sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
+            sleep_seconds = min(sleep_seconds, 30)
+            print(
+                f"yfinance bulk backoff for {','.join(group)}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})"
+            )
+            time.sleep(sleep_seconds)
+
+        if last_err is not None and not any(t in all_data for t in group):
+            print(
+                f"Failed to fetch group {','.join(group)} after {max_retries} attempts: {last_err}"
+            )
+            # Fallback: try period-based request if we were using dates
+            if period is None and not tried_period_fallback:
+                tried_period_fallback = True
+                fallback_period = os.getenv("YF_FALLBACK_PERIOD", "5y")
+                print(
+                    f"Retrying group {','.join(group)} with period={fallback_period} fallback"
+                )
+                # Attempt again with period
+                for attempt in range(max_retries):
+                    try:
+                        if base_sleep > 0:
+                            time.sleep(base_sleep)
+                        kwargs = {
+                            "interval": interval,
+                            "progress": False,
+                            "threads": False,
+                            "group_by": "ticker",
+                            "auto_adjust": False,
+                            "session": YF_SESSION,
+                            "period": fallback_period,
+                        }
+                        df = yf.download(group, **kwargs)
+                        if isinstance(df, pd.DataFrame) and not df.empty:
+                            if isinstance(df.columns, pd.MultiIndex):
+                                for t in group:
+                                    if t in df.columns.get_level_values(0):
+                                        sub = df[t].dropna(how="all")
+                                        if not sub.empty:
+                                            all_data[t] = sub
+                            else:
+                                t = group[0]
+                                all_data[t] = df.dropna(how="all")
+                            break
+                        last_err = RuntimeError(
+                            f"Empty bulk data (period fallback) for {','.join(group)} (attempt {attempt+1}/{max_retries})"
+                        )
+                    except Exception as e:
+                        last_err = e
+                    sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
+                    sleep_seconds = min(sleep_seconds, 30)
+                    print(
+                        f"yfinance bulk backoff (fallback) for {','.join(group)}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})"
+                    )
+                    time.sleep(sleep_seconds)
+
+    return all_data
 
 # ----------------------------
 # 3. Generate Correlation Matrix and Insights
@@ -878,33 +1162,60 @@ if __name__ == "__main__":
         else:
             print(f"No data returned for {indicator} ({series_id})")
     
-    # Retrieve and process market data
+    # Retrieve and process market data (bulk, cached for correlations)
     print("\n=== Retrieving and Summarizing Market Data ===")
     market_summaries = []
 
-    for name, ticker in key_assets.items():
-        data = get_yfinance_data(ticker, start_date, end_date)
+    if is_minimal_mode():
+        print("Minimal mode: using weekly data over 3y and ETF proxies")
+        assets_map = minimal_assets
+        tickers = list(assets_map.values())
+        assets_data = get_yfinance_bulk(
+            tickers,
+            period=MINIMAL_PERIOD,
+            interval=MINIMAL_INTERVAL,
+            max_retries=7,
+            backoff_factor=2.0,
+        )
+        # Use weekly lookbacks for summaries
+        effective_lookbacks = weekly_lookbacks
+    else:
+        assets_map = key_assets
+        tickers = list(assets_map.values())
+        assets_data = get_yfinance_bulk(
+            tickers,
+            start_date=start_date,
+            end_date=end_date,
+            interval="1d",
+            max_retries=7,
+            backoff_factor=2.0,
+        )
+        effective_lookbacks = lookback_periods
+
+    for name, ticker in assets_map.items():
+        data = assets_data.get(ticker, pd.DataFrame())
         if not data.empty:
             print(f"Processing {name} ({ticker}) - {len(data)} data points")
-            summary = create_market_summary(data, name, ticker, lookback_periods)
+            summary = create_market_summary(data, name, ticker, effective_lookbacks)
             if summary:
                 market_summaries.append(summary)
         else:
             print(f"No data returned for {name} ({ticker})")
-    
+
     # Calculate correlations and track correlation changes
     print("\n=== Calculating Asset Correlations and Tracking Changes ===")
-    assets_data = {}
-    for name, ticker in key_assets.items():
-        data = get_yfinance_data(ticker, start_date, end_date)
-        if not data.empty:
-            assets_data[ticker] = data
-    
     correlation_data = calculate_correlations(assets_data)
     
     # Generate the daily report
     print("\n=== Generating Daily Market Report ===")
     daily_report = generate_market_insights(macro_summaries, market_summaries, correlation_data)
+
+    # Attach pivot signals in minimal mode
+    if is_minimal_mode():
+        try:
+            daily_report["pivot_signals"] = compute_pivot_signals(assets_data)
+        except Exception as e:
+            print(f"Error computing pivot signals: {e}")
     
     # Create a custom JSON encoder to handle pandas/numpy types
     class CustomJSONEncoder(json.JSONEncoder):
@@ -1087,8 +1398,8 @@ def get_rate_expectations():
     
     try:
         # Get Fed Funds futures data (30-day Federal Funds Futures)
-        ff1 = yf.download("ZQ=F", period="1mo")  # Front-month Fed Funds future
-        ff3 = yf.download("^IRX", period="1mo")  # 3-month Treasury yield as proxy
+        ff1 = get_yfinance_data("ZQ=F", period="1mo")  # Front-month Fed Funds future
+        ff3 = get_yfinance_data("^IRX", period="1mo")  # 3-month Treasury yield as proxy
         
         # Calculate implied rates from futures prices
         if not ff1.empty:
@@ -1165,3 +1476,116 @@ def get_dot_plot_summary():
         "projections": dot_plot_data,
         "summary": "Fed projections indicate a moderately hawkish stance with higher rates through 2023-2024, followed by easing in 2025 toward the longer-run neutral rate"
     }
+
+# Compute simple pivot signals for long-horizon investing with quick pivots
+def compute_pivot_signals(assets_data: dict) -> dict:
+    """
+    Expects weekly bars when minimal mode is enabled. Uses 40-week MA and simple momentum.
+    Returns a dict with signals and brief explanations.
+    """
+    def latest(series):
+        try:
+            return float(series.dropna().iloc[-1])
+        except Exception:
+            return None
+
+    def ma(series, window):
+        try:
+            s = series.dropna().rolling(window=window).mean()
+            return float(s.iloc[-1]) if len(s) >= window else None
+        except Exception:
+            return None
+
+    def pct_change(series, periods):
+        try:
+            s = series.dropna()
+            if len(s) <= periods:
+                return None
+            return float((s.iloc[-1] / s.iloc[-(periods+1)] - 1) * 100)
+        except Exception:
+            return None
+
+    get = lambda t: assets_data.get(t)
+
+    out = {"signals": [], "metrics": {}}
+
+    spy = get("SPY")
+    hyg = get("HYG")
+    iwm = get("IWM")
+    qqq = get("QQQ")
+    uup = get("UUP")
+    gld = get("GLD")
+
+    # SPY 40w trend
+    if spy is not None and not spy.empty:
+        spy_close = spy["Close"]
+        spy_ma40 = ma(spy_close, 40)
+        spy_last = latest(spy_close)
+        risk_on = spy_last is not None and spy_ma40 is not None and spy_last > spy_ma40
+        out["metrics"].update({"SPY_last": spy_last, "SPY_MA40": spy_ma40})
+        out["signals"].append({
+            "name": "Risk-On (SPY > 40w MA)",
+            "active": bool(risk_on),
+            "detail": f"SPY {round(spy_last,2) if spy_last else 'NA'} vs MA40 {round(spy_ma40,2) if spy_ma40 else 'NA'}"
+        })
+
+    # HYG momentum (12w)
+    if hyg is not None and not hyg.empty:
+        hyg_mom12 = pct_change(hyg["Close"], 12)
+        hyg_up = hyg_mom12 is not None and hyg_mom12 > 0
+        out["metrics"]["HYG_12w_mom_pct"] = hyg_mom12
+        out["signals"].append({
+            "name": "Credit Momentum (HYG 12w)",
+            "active": bool(hyg_up),
+            "detail": f"{round(hyg_mom12,2)}%" if hyg_mom12 is not None else "NA"
+        })
+
+    # IWM confirmation
+    if iwm is not None and not iwm.empty:
+        iwm_close = iwm["Close"]
+        iwm_ma40 = ma(iwm_close, 40)
+        iwm_last = latest(iwm_close)
+        breadth_ok = iwm_last is not None and iwm_ma40 is not None and iwm_last > iwm_ma40
+        out["metrics"].update({"IWM_last": iwm_last, "IWM_MA40": iwm_ma40})
+        out["signals"].append({
+            "name": "Breadth Confirmation (IWM > 40w MA)",
+            "active": bool(breadth_ok),
+            "detail": f"IWM {round(iwm_last,2) if iwm_last else 'NA'} vs MA40 {round(iwm_ma40,2) if iwm_ma40 else 'NA'}"
+        })
+
+    # Dollar headwind
+    if uup is not None and not uup.empty and spy is not None and not spy.empty:
+        uup_close = uup["Close"]
+        uup_ma40 = ma(uup_close, 40)
+        uup_last = latest(uup_close)
+        dollar_headwind = uup_last is not None and uup_ma40 is not None and uup_last > uup_ma40
+        out["metrics"].update({"UUP_last": uup_last, "UUP_MA40": uup_ma40})
+        out["signals"].append({
+            "name": "Dollar Headwind (UUP > 40w MA)",
+            "active": bool(dollar_headwind),
+            "detail": f"UUP {round(uup_last,2) if uup_last else 'NA'} vs MA40 {round(uup_ma40,2) if uup_ma40 else 'NA'}"
+        })
+
+    # Defensive regime: GLD up + SPY down
+    if gld is not None and not gld.empty and spy is not None and not spy.empty:
+        gld_up = latest(gld["Close"]) is not None and ma(gld["Close"], 40) is not None and latest(gld["Close"]) > ma(gld["Close"], 40)
+        spy_down = latest(spy["Close"]) is not None and ma(spy["Close"], 40) is not None and latest(spy["Close"]) < ma(spy["Close"], 40)
+        out["signals"].append({
+            "name": "Defensive Regime (GLD up, SPY down)",
+            "active": bool(gld_up and spy_down),
+            "detail": "GLD above MA40 while SPY below MA40"
+        })
+
+    # Growth tilt: QQQ relative to SPY (12w momentum)
+    if qqq is not None and not qqq.empty and spy is not None and not spy.empty:
+        qqq_12 = pct_change(qqq["Close"], 12)
+        spy_12 = pct_change(spy["Close"], 12)
+        growth_tilt = (qqq_12 is not None and spy_12 is not None and qqq_12 > spy_12)
+        out["metrics"].update({"QQQ_12w": qqq_12, "SPY_12w": spy_12})
+        out["signals"].append({
+            "name": "Growth Tilt (QQQ > SPY 12w)",
+            "active": bool(growth_tilt),
+            "detail": f"QQQ {round(qqq_12,2) if qqq_12 is not None else 'NA'}% vs SPY {round(spy_12,2) if spy_12 is not None else 'NA'}%"
+        })
+
+    return out
