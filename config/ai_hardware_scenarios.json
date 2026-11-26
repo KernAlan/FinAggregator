@@ -1,0 +1,223 @@
+{
+  "model_year": 2028,
+  "tax_rate": 0.16,
+  "target_pe": 30.0,
+  "current_market_caps_override_usd": {},
+  "companies": {
+    "NVDA": {
+      "name": "NVIDIA",
+      "baseline_revenue_usd": 215938000000,
+      "baseline_net_income_usd": 120067000000,
+      "baseline_growth_without_ai_upside": 0.08,
+      "scenario_revenue_multiple": 22.0
+    },
+    "AMD": {
+      "name": "AMD",
+      "baseline_revenue_usd": 34639000000,
+      "baseline_net_income_usd": 4335000000,
+      "baseline_growth_without_ai_upside": 0.06,
+      "scenario_revenue_multiple": 28.0
+    },
+    "INTC": {
+      "name": "Intel",
+      "baseline_revenue_usd": 52900000000,
+      "baseline_net_income_usd": -300000000,
+      "baseline_growth_without_ai_upside": 0.03,
+      "scenario_revenue_multiple": 16.0
+    },
+    "SNDK": {
+      "name": "SanDisk",
+      "baseline_revenue_usd": 13180000000,
+      "baseline_net_income_usd": 4510000000,
+      "baseline_growth_without_ai_upside": 0.04,
+      "scenario_revenue_multiple": 18.0
+    }
+  },
+  "scenarios": {
+    "base_bull": {
+      "description": "Strong AI buildout without extreme training-cluster overbuild.",
+      "annual_ai_accelerator_spend_usd": 360000000000,
+      "accelerator_asp_usd": 28000,
+      "accelerator_supplier_share": {
+        "NVDA": 0.72,
+        "AMD": 0.16,
+        "other": 0.12
+      },
+      "host_cpu_per_accelerator": 0.25,
+      "host_cpu_asp_usd": 4500,
+      "host_cpu_supplier_share": {
+        "AMD": 0.55,
+        "INTC": 0.45
+      },
+      "storage_tb_per_accelerator": 32,
+      "storage_asp_per_tb_usd": 72,
+      "storage_supplier_share": {
+        "SNDK": 0.12,
+        "other": 0.88
+      },
+      "segment_operating_margin": {
+        "accelerator": {
+          "NVDA": 0.58,
+          "AMD": 0.34,
+          "other": 0.25
+        },
+        "host_cpu": {
+          "AMD": 0.27,
+          "INTC": 0.18
+        },
+        "storage": {
+          "SNDK": 0.14,
+          "other": 0.12
+        }
+      }
+    },
+    "supercycle": {
+      "description": "Aggressive hyperscaler, enterprise, sovereign, and inference demand.",
+      "annual_ai_accelerator_spend_usd": 650000000000,
+      "accelerator_asp_usd": 32000,
+      "accelerator_supplier_share": {
+        "NVDA": 0.68,
+        "AMD": 0.20,
+        "other": 0.12
+      },
+      "host_cpu_per_accelerator": 0.25,
+      "host_cpu_asp_usd": 5000,
+      "host_cpu_supplier_share": {
+        "AMD": 0.6,
+        "INTC": 0.4
+      },
+      "storage_tb_per_accelerator": 48,
+      "storage_asp_per_tb_usd": 80,
+      "storage_supplier_share": {
+        "SNDK": 0.14,
+        "other": 0.86
+      },
+      "segment_operating_margin": {
+        "accelerator": {
+          "NVDA": 0.6,
+          "AMD": 0.38,
+          "other": 0.25
+        },
+        "host_cpu": {
+          "AMD": 0.3,
+          "INTC": 0.2
+        },
+        "storage": {
+          "SNDK": 0.18,
+          "other": 0.12
+        }
+      }
+    },
+    "amd_anthropic_shift": {
+      "description": "Base bull spend, but AMD-Anthropic-style wins shift ~4pts of accelerator share from NVDA to AMD (pure substitution, no demand growth).",
+      "annual_ai_accelerator_spend_usd": 360000000000,
+      "accelerator_asp_usd": 28000,
+      "accelerator_supplier_share": {
+        "NVDA": 0.68,
+        "AMD": 0.20,
+        "other": 0.12
+      },
+      "host_cpu_per_accelerator": 0.25,
+      "host_cpu_asp_usd": 4500,
+      "host_cpu_supplier_share": {
+        "AMD": 0.55,
+        "INTC": 0.45
+      },
+      "storage_tb_per_accelerator": 32,
+      "storage_asp_per_tb_usd": 72,
+      "storage_supplier_share": {
+        "SNDK": 0.12,
+        "other": 0.88
+      },
+      "segment_operating_margin": {
+        "accelerator": {
+          "NVDA": 0.58,
+          "AMD": 0.34,
+          "other": 0.25
+        },
+        "host_cpu": {
+          "AMD": 0.27,
+          "INTC": 0.18
+        },
+        "storage": {
+          "SNDK": 0.14,
+          "other": 0.12
+        }
+      }
+    },
+    "structural_bear_nvda": {
+      "description": "True structural bear: capex rolls over, NVDA loses share AND pricing power (margin compression from real competition).",
+      "annual_ai_accelerator_spend_usd": 250000000000,
+      "accelerator_asp_usd": 24000,
+      "accelerator_supplier_share": {
+        "NVDA": 0.55,
+        "AMD": 0.26,
+        "other": 0.19
+      },
+      "host_cpu_per_accelerator": 0.25,
+      "host_cpu_asp_usd": 4500,
+      "host_cpu_supplier_share": {
+        "AMD": 0.55,
+        "INTC": 0.45
+      },
+      "storage_tb_per_accelerator": 32,
+      "storage_asp_per_tb_usd": 72,
+      "storage_supplier_share": {
+        "SNDK": 0.12,
+        "other": 0.88
+      },
+      "segment_operating_margin": {
+        "accelerator": {
+          "NVDA": 0.45,
+          "AMD": 0.3,
+          "other": 0.22
+        },
+        "host_cpu": {
+          "AMD": 0.27,
+          "INTC": 0.18
+        },
+        "storage": {
+          "SNDK": 0.14,
+          "other": 0.12
+        }
+      }
+    },
+    "mania": {
+      "description": "Extreme capacity race where supply, power, and capital discipline stretch.",
+      "annual_ai_accelerator_spend_usd": 1000000000000,
+      "accelerator_asp_usd": 35000,
+      "accelerator_supplier_share": {
+        "NVDA": 0.62,
+        "AMD": 0.24,
+        "other": 0.14
+      },
+      "host_cpu_per_accelerator": 0.25,
+      "host_cpu_asp_usd": 5200,
+      "host_cpu_supplier_share": {
+        "AMD": 0.62,
+        "INTC": 0.38
+      },
+      "storage_tb_per_accelerator": 64,
+      "storage_asp_per_tb_usd": 90,
+      "storage_supplier_share": {
+        "SNDK": 0.16,
+        "other": 0.84
+      },
+      "segment_operating_margin": {
+        "accelerator": {
+          "NVDA": 0.58,
+          "AMD": 0.4,
+          "other": 0.25
+        },
+        "host_cpu": {
+          "AMD": 0.31,
+          "INTC": 0.2
+        },
+        "storage": {
+          "SNDK": 0.2,
+          "other": 0.12
+        }
+      }
+    }
+  }
+}
