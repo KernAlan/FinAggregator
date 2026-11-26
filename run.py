@@ -1,1591 +1,251 @@
 import datetime
-import time
-import random
-import pandas as pd
-import yfinance as yf
-from fredapi import Fred
-import os
-import numpy as np
 import json
-import requests
-from bs4 import BeautifulSoup
-import re
-import matplotlib.pyplot as plt
-from dotenv import load_dotenv
+import os
 
-# Load environment variables from .env file
-load_dotenv()
+from config.settings import (
+    COINALYZE_API_KEY,
+    DATA_DIR,
+    END_DATE,
+    FMP_API_KEY,
+    MINIMAL_MODE,
+    QUANT_DUMP_ENABLE,
+    QUANT_INCLUDE_MACRO_HISTORY,
+    QUANT_INCLUDE_PRICE_HISTORY,
+    QUANT_INCLUDE_YF_OPTIONS,
+    QUANT_OPTIONS_EXPIRIES_LIMIT,
+    QUANT_OPTIONS_TICKERS,
+    QUANT_STRICT_QA,
+    START_DATE,
+)
+from config.assets import (
+    FMP_TICKERS_FULL,
+    FMP_TICKERS_MINIMAL,
+    KEY_ASSETS,
+    LOOKBACK_PERIODS,
+    MACRO_INDICATORS,
+    MINIMAL_ASSETS,
+)
+from fetchers.fred import get_all_macro_data_with_series
+from fetchers.tiingo import get_bulk_data
+from fetchers.cftc import fetch_cot_positioning
+from fetchers.crypto_sentiment import fetch_crypto_sentiment
+from fetchers.fmp import fetch_valuations
+from fetchers.coinalyze import fetch_crypto_derivatives
+from fetchers.yfinance_quant import fetch_yfinance_quant_data
+from processors.correlations import calculate_correlations
+from processors.insights import generate_market_insights
+from processors.pivot_signals import compute_pivot_signals
+from processors.ratios import calculate_intermarket_ratios
+from processors.quant_dataset import build_quant_research_dataset
+from processors.report_delta import compute_report_delta
+from processors.technical import create_market_summary
+from utils.logging import setup_logging
+from utils.serialization import CustomJSONEncoder
 
-# Optional HTTP caching to reduce repeat hits
-try:
-    import requests_cache  # type: ignore
-    cache_backend = os.getenv("YF_CACHE_BACKEND", "sqlite")
-    cache_expire = int(os.getenv("YF_CACHE_EXPIRE_SECONDS", "1800"))  # 30 minutes default
-    requests_cache.install_cache(
-        cache_name=os.getenv("YF_CACHE_NAME", "yf_cache"),
-        backend=cache_backend,
-        expire_after=cache_expire,
+
+def main():
+    logger = setup_logging()
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+    # 1. Macro data from FRED
+    logger.info("=== Retrieving and Summarizing Macroeconomic Indicators ===")
+    macro_summaries, macro_histories = get_all_macro_data_with_series(
+        MACRO_INDICATORS, START_DATE, END_DATE
     )
-    print(f"requests-cache enabled (backend={cache_backend}, expire={cache_expire}s)")
-except Exception:
-    pass
 
-# Shared session for yfinance requests
-YF_SESSION = requests.Session()
-YF_SESSION.headers.update({
-    "User-Agent": os.getenv(
-        "YF_USER_AGENT",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/123.0 Safari/537.36",
-    )
-})
+    # 2. Market data from Tiingo
+    logger.info("=== Retrieving and Summarizing Market Data ===")
 
-# ----------------------------
-# Configuration & API Setup
-# ----------------------------
-
-# Load FRED API key from environment variable
-FRED_API_KEY = os.getenv('FRED_API_KEY')
-if not FRED_API_KEY:
-    raise ValueError("FRED_API_KEY not found in environment variables. Please check your .env file.")
-fred = Fred(api_key=FRED_API_KEY)
-
-# Define the date range (5 years of historical data for better pattern recognition)
-end_date = datetime.datetime.today().strftime("%Y-%m-%d")
-start_date = (datetime.datetime.today() - datetime.timedelta(days=5*365)).strftime("%Y-%m-%d")
-
-# Create output directory for data
-os.makedirs("data", exist_ok=True)
-
-# Time periods for aggregation
-DAILY_LOOKBACK = 1  # Previous day
-WEEKLY_LOOKBACK = 7  # 1 week
-MONTHLY_LOOKBACK = 30  # ~1 month
-QUARTERLY_LOOKBACK = 90  # ~1 quarter
-YEARLY_LOOKBACK = 365  # 1 year
-
-# ----------------------------
-# Function to create aggregated data for LLM
-# ----------------------------
-
-def create_market_summary(data, name, ticker, lookback_periods):
-    """Create a summary of market data suitable for LLM consumption"""
-    if data.empty:
-        return None
-    
-    # Current values
-    latest_date = data.index[-1].strftime('%Y-%m-%d')
-    current_price = data['Close'].iloc[-1]
-    
-    # Calculate returns for different periods
-    returns = {}
-    volatility = {}
-    
-    for period_name, days in lookback_periods.items():
-        if len(data) > days:
-            # Calculate return
-            prior_price = data['Close'].iloc[-(days+1)] if len(data) > days + 1 else data['Close'].iloc[0]
-            period_return = (current_price / prior_price - 1) * 100
-            returns[period_name] = round(period_return, 2)
-            
-            # Calculate volatility (stddev of returns)
-            if days > 5:  # Only calculate for periods longer than a week
-                period_data = data.iloc[-days:]
-                daily_returns = period_data['Close'].pct_change().dropna()
-                period_vol = daily_returns.std() * 100
-                volatility[period_name] = round(period_vol, 2)
-    
-    # Technical indicators (current values)
-    tech_indicators = {}
-    
-    # Moving Averages
-    if len(data) >= 50:
-        ma50 = data['Close'].rolling(window=50).mean().iloc[-1]
-        tech_indicators['MA_50'] = round(ma50, 2)
-        tech_indicators['Price_to_MA50'] = round(current_price / ma50, 2)
-    
-    if len(data) >= 200:
-        ma200 = data['Close'].rolling(window=200).mean().iloc[-1]
-        tech_indicators['MA_200'] = round(ma200, 2)
-        tech_indicators['Price_to_MA200'] = round(current_price / ma200, 2)
-    
-    # RSI (simplified calculation)
-    if len(data) >= 14:
-        try:
-            # Calculate RSI directly using numpy
-            delta = data['Close'].diff().dropna().values
-            gains = np.where(delta > 0, delta, 0)
-            losses = np.where(delta < 0, -delta, 0)
-            
-            # Calculate average gains and losses
-            avg_gain = np.mean(gains[-14:])
-            avg_loss = np.mean(losses[-14:])
-            
-            if avg_loss > 0:
-                rs = avg_gain / avg_loss
-                rsi = 100 - (100 / (1 + rs))
-                tech_indicators['RSI_14'] = round(rsi, 2)
-        except Exception as e:
-            print(f"Error calculating RSI for {ticker}: {e}")
-    
-    # MACD
-    if len(data) >= 26:
-        exp1 = data['Close'].ewm(span=12, adjust=False).mean().iloc[-1]
-        exp2 = data['Close'].ewm(span=26, adjust=False).mean().iloc[-1]
-        macd = exp1 - exp2
-        tech_indicators['MACD'] = round(macd, 2)
-    
-    # Create summary object
-    summary = {
-        'name': name,
-        'ticker': ticker,
-        'date': latest_date,
-        'current_price': {ticker: round(current_price, 2)},
-        'returns': {
-            'daily': {ticker: returns.get('daily')},
-            'weekly': {ticker: returns.get('weekly')},
-            'monthly': {ticker: returns.get('monthly')},
-            'quarterly': {ticker: returns.get('quarterly')},
-            'yearly': {ticker: returns.get('yearly')}
-        },
-        'volatility': {
-            'weekly': {ticker: volatility.get('weekly')},
-            'monthly': {ticker: volatility.get('monthly')},
-            'quarterly': {ticker: volatility.get('quarterly')},
-            'yearly': {ticker: volatility.get('yearly')}
-        },
-        'technical_indicators': tech_indicators
-    }
-    
-    # Trend analysis
-    if len(data) >= 90:  # Need at least 3 months of data
-        try:
-            # Identify if in uptrend, downtrend, or consolidation
-            short_ma = data['Close'].rolling(window=20).mean()
-            long_ma = data['Close'].rolling(window=50).mean()
-            
-            # Get scalar values for comparison - proper way to convert Series to float
-            short_current = short_ma.iloc[-1].item()
-            short_prev = short_ma.iloc[-2].item()
-            long_current = long_ma.iloc[-1].item()
-            long_prev = long_ma.iloc[-2].item()
-            
-            # Get value from N periods ago for trend changes
-            trend_change_window = min(20, len(data)-1)
-            short_past = short_ma.iloc[-trend_change_window].item()
-            long_past = long_ma.iloc[-trend_change_window].item()
-            
-            # Current trend
-            if short_current > long_current and short_prev > long_prev:
-                trend = "Uptrend"
-            elif short_current < long_current and short_prev < long_prev:
-                trend = "Downtrend"
-            else:
-                trend = "Consolidation/Mixed"
-                
-            # Trend change detection
-            if short_current > long_current and short_past < long_past:
-                trend = "Recent Bullish Crossover"
-            elif short_current < long_current and short_past > long_past:
-                trend = "Recent Bearish Crossover"
-                
-            summary['trend'] = trend
-        except Exception as e:
-            print(f"Error calculating trend for {ticker}: {e}")
-            summary['trend'] = "Calculation Error"
-    
-    return summary
-
-def summarize_macro_indicator(data, name, series_id):
-    """Create a summary of macroeconomic data for LLM consumption"""
-    if data.empty:
-        return None
-    
-    # Sort data by index to ensure it's in chronological order
-    data = data.sort_index()
-    
-    # Get current and previous values
-    latest_date = data.index[-1].strftime('%Y-%m-%d')
-    current_value = data.iloc[-1]
-    
-    # Calculate changes
-    changes = {}
-    if len(data) > 1:
-        previous_value = data.iloc[-2]
-        changes['previous_period'] = round(current_value - previous_value, 2)
-        changes['previous_period_pct'] = round((current_value / previous_value - 1) * 100, 2) if previous_value != 0 else None
-    
-    # Year-over-year change if we have data from a year ago
-    yearly_data = data[data.index < (data.index[-1] - pd.DateOffset(months=11))]
-    if not yearly_data.empty:
-        year_ago_value = yearly_data.iloc[-1]
-        changes['year_over_year'] = round(current_value - year_ago_value, 2)
-        changes['year_over_year_pct'] = round((current_value / year_ago_value - 1) * 100, 2) if year_ago_value != 0 else None
-    
-    # Trend analysis - determine if indicator is increasing, decreasing, or stable
-    if len(data) >= 3:
-        recent_values = data.iloc[-3:].values
-        if all(recent_values[i] < recent_values[i+1] for i in range(len(recent_values)-1)):
-            trend = "Increasing"
-        elif all(recent_values[i] > recent_values[i+1] for i in range(len(recent_values)-1)):
-            trend = "Decreasing"
-        else:
-            trend = "Mixed/Stable"
+    if MINIMAL_MODE:
+        logger.info("Minimal mode enabled (%d tickers)", len(MINIMAL_ASSETS))
+        assets_map = MINIMAL_ASSETS
     else:
-        trend = "Insufficient Data"
-    
-    # Create summary object
-    summary = {
-        'name': name,
-        'series_id': series_id,
-        'date': latest_date,
-        'current_value': round(current_value, 2) if not pd.isna(current_value) else None,
-        'changes': changes,
-        'trend': trend
-    }
-    
-    # Add 5-year range
-    if len(data) > 12:  # If we have enough data
-        summary['five_year_high'] = round(data.max(), 2)
-        summary['five_year_low'] = round(data.min(), 2)
-        summary['current_vs_high_pct'] = round((current_value / data.max() - 1) * 100, 2) if data.max() != 0 else None
-    
-    return summary
+        assets_map = KEY_ASSETS
 
-# ----------------------------
-# 1. Retrieve Macroeconomic Data with Aggregation
-# ----------------------------
+    tickers = list(assets_map.values())
+    assets_data = get_bulk_data(tickers, START_DATE, END_DATE)
 
-# Expanded map of indicator names to FRED series IDs
-macro_indicators = {
-    # Economic Growth
-    "GDP": "GDP",                                 # Gross Domestic Product
-    "Real GDP": "GDPC1",                          # Real Gross Domestic Product
-    "GDP Growth Rate": "A191RL1Q225SBEA",         # Real GDP Growth Rate
-    
-    # Employment
-    "Unemployment Rate": "UNRATE",                # Unemployment Rate
-    "Initial Jobless Claims": "ICSA",             # Initial Claims for Unemployment Insurance
-    "Employment Population Ratio": "EMRATIO",     # Employment-Population Ratio
-    
-    # Inflation
-    "Consumer Price Index (CPI)": "CPIAUCSL",     # All items CPI
-    "Core CPI": "CPILFESL",                       # CPI less food and energy
-    "Producer Price Index (PPI)": "PPIACO",       # Producer Price Index: All Commodities
-    "PCE Price Index": "PCEPILFE",                # Personal Consumption Expenditures Price Index (Core)
-    
-    # Monetary Policy
-    "Federal Funds Rate": "FEDFUNDS",             # Effective Federal Funds Rate
-    "Money Supply M2": "M2SL",                    # Money Stock M2
-    "10-Year Treasury Rate": "GS10",              # 10-Year Treasury Constant Maturity Rate
-    "2-Year Treasury Rate": "GS2",                # 2-Year Treasury Constant Maturity Rate
-    "Treasury Yield Curve": "T10Y2Y",             # 10-Year Treasury Minus 2-Year Treasury
-    
-    # Credit Spreads
-    "Baa Corporate Bond Yield": "BAA",            # Moody's Seasoned Baa Corporate Bond Yield
-    "Aaa Corporate Bond Yield": "AAA",            # Moody's Seasoned Aaa Corporate Bond Yield
-    "Corporate Bond Spread": "BAA10Y",            # Baa Corporate Bond Yield Relative to 10-Year Treasury
-    "High Yield Spread": "BAAFFM",                # Baa Corporate Bond Yield Relative to Fed Funds
-    "TED Spread": "TEDRATE",                      # TED Spread (3-Month LIBOR - 3-Month Treasury)
-    
-    # Liquidity Measures
-    "Commercial Bank Assets": "TLAACBW027SBOG",   # Total Assets, All Commercial Banks
-    "Excess Reserves": "EXCSRESNS",               # Excess Reserves of Depository Institutions
-    "Commercial Paper Outstanding": "COMPOUT",     # Commercial Paper Outstanding
-    "Bank Credit": "TOTBKCR",                     # Bank Credit, All Commercial Banks
-    "Institutional Money Funds": "WIMFSL",         # Institutional Money Funds
-    
-    # Key Indicators
-    "Consumer Sentiment": "UMCSENT",              # University of Michigan Consumer Sentiment
-    "Retail Sales": "RSAFS",                      # Retail Sales
-    "Industrial Production": "INDPRO",            # Industrial Production Index
-    
-    # Adding the corrected indicators with valid FRED series IDs
-    "Average Hourly Earnings": "CES0500000003",  # Wage growth
-    "Average Hourly Earnings YoY": "AHETPI",     # Year-over-year wage growth (corrected)
-    "ISM Manufacturing PMI": "MANEMP",           # Manufacturing employment as proxy (corrected)
-    "ISM Services PMI": "SRVPRD",                # Services production index (corrected)
-}
-
-def get_fred_data(series_id, start, end):
-    """Retrieve a time series from FRED."""
-    try:
-        series = fred.get_series(series_id, start, end)
-        return series
-    except Exception as e:
-        print(f"Error fetching {series_id}: {e}")
-        return pd.Series()
-
-# ----------------------------
-# 2. Market Data with Aggregation
-# ----------------------------
-
-# Define lookback periods for return calculations
-lookback_periods = {
-    "daily": DAILY_LOOKBACK,
-    "weekly": WEEKLY_LOOKBACK,
-    "monthly": MONTHLY_LOOKBACK,
-    "quarterly": QUARTERLY_LOOKBACK,
-    "yearly": YEARLY_LOOKBACK
-}
-
-# Define our key market indices and assets
-key_assets = {
-    # Major Indices
-    "S&P 500": "^GSPC",
-    "Dow Jones": "^DJI",
-    "NASDAQ": "^IXIC",
-    "Russell 2000": "^RUT",
-    "VIX": "^VIX",
-    
-    # Tech Sector
-    "Technology Sector": "XLK",
-    "Semiconductor ETF": "SMH",
-    "Software ETF": "IGV",
-    "AI & Robotics ETF": "BOTZ",
-    
-    # MAG 7 Stocks
-    "Apple": "AAPL",
-    "Microsoft": "MSFT",
-    "Alphabet": "GOOGL",
-    "Amazon": "AMZN",
-    "Meta": "META",
-    "Tesla": "TSLA",
-    "NVIDIA": "NVDA",
-    
-    # Other AI Players
-    "AMD": "AMD",
-    "Palantir": "PLTR",
-    "C3.ai": "AI",
-    "Super Micro": "SMCI",
-    
-    # Crypto
-    "Bitcoin": "BTC-USD",
-    "Ethereum": "ETH-USD",
-}
-
-# Minimal mode assets (lower Yahoo load, still informative)
-minimal_assets = {
-    # Core equity exposures via ETFs (avoid caret indices)
-    "S&P 500 ETF": "SPY",
-    "Nasdaq 100 ETF": "QQQ",
-    "Russell 2000 ETF": "IWM",
-    # Defensive / macro overlays
-    "US Core Bonds": "BND",  # or AGG
-    "High Yield Credit": "HYG",
-    "US Dollar Index": "UUP",
-    "Gold": "GLD",
-    # Optional diversifier / sentiment
-    "Bitcoin": "BTC-USD",
-}
-
-# Minimal mode config (env overrides allowed)
-def is_minimal_mode() -> bool:
-    return os.getenv("MINIMAL_MODE", "1").strip() not in ("0", "false", "False")
-
-MINIMAL_INTERVAL = os.getenv("YF_MINIMAL_INTERVAL", "1wk")
-MINIMAL_PERIOD = os.getenv("YF_MINIMAL_PERIOD", "3y")
-
-# Lookbacks for weekly data (number of bars, not days)
-weekly_lookbacks = {
-    "daily": 1,      # 1 bar ~ 1 week
-    "weekly": 4,     # ~1 month
-    "monthly": 12,   # ~3 months
-    "quarterly": 26, # ~6 months
-    "yearly": 52,    # ~1 year
-}
-
-def get_yfinance_data(
-    ticker,
-    start_date=None,
-    end_date=None,
-    interval="1d",
-    period=None,
-    max_retries=5,
-    backoff_factor=1.5,
-    base_sleep=None,
-):
-    """Retrieve historical data from yfinance with retry/backoff.
-
-    Supports either `start_date`/`end_date` or `period`.
-    """
-    # Per-call base sleep (throttle) from env with sensible default
-    if base_sleep is None:
-        try:
-            base_sleep = float(os.getenv("YF_SLEEP_SECONDS", "0.5"))
-        except Exception:
-            base_sleep = 0.5
-
-    def _is_rate_limited(err: Exception) -> bool:
-        msg = str(err).lower()
-        return (
-            "too many requests" in msg
-            or "rate" in msg and "limit" in msg
-            or "429" in msg
-        )
-
-    last_err = None
-    tried_period_fallback = False
-    for attempt in range(max_retries):
-        try:
-            # Small base delay before each attempt to be nice to the API
-            if base_sleep > 0:
-                time.sleep(base_sleep)
-
-            kwargs = {
-                "interval": interval,
-                "progress": False,
-                "threads": False,
-                "auto_adjust": False,
-                "session": YF_SESSION,
-            }
-            if period is not None:
-                kwargs["period"] = period
-            else:
-                kwargs["start"] = start_date
-                kwargs["end"] = end_date
-
-            data = yf.download(ticker, **kwargs)
-            # If we got data, return it
-            if isinstance(data, pd.DataFrame) and not data.empty:
-                return data
-
-            # Empty response – wait and retry a couple of times
-            last_err = RuntimeError(f"Empty data for {ticker} (attempt {attempt+1}/{max_retries})")
-            # Fall through to backoff below
-        except Exception as e:
-            last_err = e
-            if not _is_rate_limited(e):
-                # Not a rate limit issue – don't spin
-                print(f"Error fetching {ticker}: {e}")
-                break
-
-        # Exponential backoff with jitter
-        sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
-        # Cap backoff to something reasonable
-        sleep_seconds = min(sleep_seconds, 30)
-        print(f"yfinance backoff for {ticker}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})")
-        time.sleep(sleep_seconds)
-
-    # If we exhausted retries, report and return empty
-    if last_err is not None:
-        print(f"Failed to fetch {ticker} after {max_retries} attempts: {last_err}")
-        # Fallback: try period-based request if we were using dates
-        if period is None and not tried_period_fallback:
-            tried_period_fallback = True
-            # Estimate period from date span (default to 5y)
-            fallback_period = os.getenv("YF_FALLBACK_PERIOD", "5y")
-            print(f"Retrying {ticker} with period={fallback_period} fallback")
-            return get_yfinance_data(
-                ticker,
-                start_date=None,
-                end_date=None,
-                interval=interval,
-                period=fallback_period,
-                max_retries=max_retries,
-                backoff_factor=backoff_factor,
-                base_sleep=base_sleep,
-            )
-    return pd.DataFrame()
-
-
-def get_yfinance_bulk(
-    tickers,
-    start_date=None,
-    end_date=None,
-    interval="1d",
-    period=None,
-    max_retries=5,
-    backoff_factor=1.5,
-    base_sleep=None,
-    batch_size=None,
-):
-    """Download multiple tickers in one call (or small batches) with retry/backoff.
-
-    Returns dict[ticker] -> DataFrame.
-    """
-    if not tickers:
-        return {}
-
-    # Determine throttle and batching
-    if base_sleep is None:
-        try:
-            base_sleep = float(os.getenv("YF_SLEEP_SECONDS", "0.5"))
-        except Exception:
-            base_sleep = 0.5
-
-    if batch_size is None:
-        try:
-            batch_size = int(os.getenv("YF_BATCH_SIZE", "50"))
-        except Exception:
-            batch_size = 50
-
-    def _chunks(lst, n):
-        for i in range(0, len(lst), n):
-            yield lst[i : i + n]
-
-    all_data = {}
-
-    for group in _chunks(list(tickers), max(1, batch_size)):
-        last_err = None
-        tried_period_fallback = False
-        for attempt in range(max_retries):
-            try:
-                if base_sleep > 0:
-                    time.sleep(base_sleep)
-
-                kwargs = {
-                    "interval": interval,
-                    "progress": False,
-                    "threads": False,
-                    "group_by": "ticker",
-                    "auto_adjust": False,
-                    "session": YF_SESSION,
-                }
-                if period is not None:
-                    kwargs["period"] = period
-                else:
-                    kwargs["start"] = start_date
-                    kwargs["end"] = end_date
-
-                df = yf.download(group, **kwargs)
-
-                # Normalize to a MultiIndex on columns (Ticker -> Fields)
-                # yfinance with group_by='ticker' returns columns as a column index level 0: ticker
-                # When only 1 ticker in group, it may return a simple DataFrame; handle both
-                if isinstance(df, pd.DataFrame) and not df.empty:
-                    if isinstance(df.columns, pd.MultiIndex):
-                        # Multi-ticker case
-                        for t in group:
-                            if t in df.columns.get_level_values(0):
-                                sub = df[t].dropna(how="all")
-                                if not sub.empty:
-                                    all_data[t] = sub
-                    else:
-                        # Single-ticker case
-                        t = group[0]
-                        all_data[t] = df.dropna(how="all")
-                    break  # success for this group
-
-                last_err = RuntimeError(
-                    f"Empty bulk data for {','.join(group)} (attempt {attempt+1}/{max_retries})"
-                )
-            except Exception as e:
-                last_err = e
-
-            sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
-            sleep_seconds = min(sleep_seconds, 30)
-            print(
-                f"yfinance bulk backoff for {','.join(group)}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})"
-            )
-            time.sleep(sleep_seconds)
-
-        if last_err is not None and not any(t in all_data for t in group):
-            print(
-                f"Failed to fetch group {','.join(group)} after {max_retries} attempts: {last_err}"
-            )
-            # Fallback: try period-based request if we were using dates
-            if period is None and not tried_period_fallback:
-                tried_period_fallback = True
-                fallback_period = os.getenv("YF_FALLBACK_PERIOD", "5y")
-                print(
-                    f"Retrying group {','.join(group)} with period={fallback_period} fallback"
-                )
-                # Attempt again with period
-                for attempt in range(max_retries):
-                    try:
-                        if base_sleep > 0:
-                            time.sleep(base_sleep)
-                        kwargs = {
-                            "interval": interval,
-                            "progress": False,
-                            "threads": False,
-                            "group_by": "ticker",
-                            "auto_adjust": False,
-                            "session": YF_SESSION,
-                            "period": fallback_period,
-                        }
-                        df = yf.download(group, **kwargs)
-                        if isinstance(df, pd.DataFrame) and not df.empty:
-                            if isinstance(df.columns, pd.MultiIndex):
-                                for t in group:
-                                    if t in df.columns.get_level_values(0):
-                                        sub = df[t].dropna(how="all")
-                                        if not sub.empty:
-                                            all_data[t] = sub
-                            else:
-                                t = group[0]
-                                all_data[t] = df.dropna(how="all")
-                            break
-                        last_err = RuntimeError(
-                            f"Empty bulk data (period fallback) for {','.join(group)} (attempt {attempt+1}/{max_retries})"
-                        )
-                    except Exception as e:
-                        last_err = e
-                    sleep_seconds = (backoff_factor ** attempt) + random.uniform(0, 0.5)
-                    sleep_seconds = min(sleep_seconds, 30)
-                    print(
-                        f"yfinance bulk backoff (fallback) for {','.join(group)}: sleeping {round(sleep_seconds,2)}s (attempt {attempt+1})"
-                    )
-                    time.sleep(sleep_seconds)
-
-    return all_data
-
-# ----------------------------
-# 3. Generate Correlation Matrix and Insights
-# ----------------------------
-
-def track_correlation_changes(assets_data, lookback_periods={"short": 30, "long": 90}):
-    """Track changes in correlations between key asset pairs to identify divergences"""
-    import numpy as np
-    
-    # Define key pairs to track (important relationships that can signal market shifts)
-    key_pairs = [
-        # Market indices vs. volatility (inverse relationship expected)
-        ("^GSPC", "^VIX"),  # S&P 500 vs VIX - classic fear gauge
-        
-        # Crypto vs. equities (divergence can signal risk-on/risk-off shifts)
-        ("^GSPC", "BTC-USD"),  # S&P 500 vs Bitcoin
-        ("NVDA", "BTC-USD"),   # NVIDIA vs Bitcoin (AI/crypto narrative)
-        
-        # Tech vs. broad market (divergence can signal sector rotation)
-        ("XLK", "^GSPC"),      # Tech Sector vs S&P 500
-        ("SMH", "^GSPC"),      # Semiconductors vs S&P 500
-        
-        # Growth vs. defensive (divergence can signal economic outlook shifts)
-        ("XLK", "^DJI"),       # Tech vs Dow Jones (growth vs. value)
-        
-        # Different market cap indices (small vs large cap divergence)
-        ("^GSPC", "^RUT"),     # S&P 500 vs Russell 2000
-        
-        # Key tech stocks vs their sector (leadership changes)
-        ("AAPL", "XLK"),       # Apple vs Tech Sector
-        ("NVDA", "SMH"),       # NVIDIA vs Semiconductor ETF
-    ]
-    
-    correlation_changes = []
-    
-    # Calculate short and long-term correlations for each pair
-    for ticker1, ticker2 in key_pairs:
-        if ticker1 not in assets_data or ticker2 not in assets_data:
-            continue
-            
-        data1 = assets_data[ticker1]
-        data2 = assets_data[ticker2]
-        
-        # Skip if not enough data
-        if len(data1) < max(lookback_periods.values()) or len(data2) < max(lookback_periods.values()):
-            continue
-            
-        # Calculate returns
-        returns1 = data1['Close'].pct_change().dropna()
-        returns2 = data2['Close'].pct_change().dropna()
-        
-        # Align dates
-        common_dates = returns1.index.intersection(returns2.index)
-        if len(common_dates) < max(lookback_periods.values()):
-            continue
-            
-        aligned_returns1 = returns1.loc[common_dates]
-        aligned_returns2 = returns2.loc[common_dates]
-        
-        # Calculate correlations for different time periods
-        correlations = {}
-        
-        for period_name, days in lookback_periods.items():
-            if len(common_dates) >= days:
-                # Ensure we have at least 2 elements for correlation
-                if days < 2:
-                    continue
-                    
-                # Get the returns for the period and convert to numpy arrays
-                period_returns1 = aligned_returns1[-days:].values
-                period_returns2 = aligned_returns2[-days:].values
-                
-                # Handle empty arrays or arrays with single elements
-                if len(period_returns1) < 2 or len(period_returns2) < 2:
-                    continue
-                
-                try:
-                    # Use numpy's corrcoef for a simple scalar result
-                    corr = np.corrcoef(period_returns1, period_returns2)[0, 1]
-                    
-                    if not np.isnan(corr):
-                        correlations[period_name] = round(corr, 2)
-                except Exception as e:
-                    print(f"Error calculating correlation for {ticker1} vs {ticker2} ({period_name}): {e}")
-        
-        # Calculate correlation change if we have both periods
-        if "short" in correlations and "long" in correlations:
-            correlation_change = correlations["short"] - correlations["long"]
-            
-            # Record pair and correlations
-            pair_data = {
-                "pair": f"{ticker1} vs {ticker2}",
-                "short_term_corr": correlations["short"],
-                "long_term_corr": correlations["long"],
-                "correlation_change": round(correlation_change, 2)
-            }
-            
-            # Add interpretation
-            if abs(correlation_change) >= 0.2:
-                if correlation_change > 0:
-                    pair_data["interpretation"] = "Strengthening relationship"
-                else:
-                    pair_data["interpretation"] = "Weakening relationship"
-                    
-                # Special case for typically inverse relationships (like S&P 500 vs VIX)
-                if ticker2 == "^VIX" and ticker1 in ["^GSPC", "^DJI", "^IXIC"]:
-                    if correlation_change > 0:
-                        pair_data["interpretation"] = "WARNING: Inverse relationship weakening"
-                    else:
-                        pair_data["interpretation"] = "Normal: Inverse relationship strengthening"
-            else:
-                pair_data["interpretation"] = "Stable relationship"
-                
-            correlation_changes.append(pair_data)
-    
-    # Sort by absolute correlation change (largest changes first)
-    correlation_changes.sort(key=lambda x: abs(x["correlation_change"]), reverse=True)
-    
-    return correlation_changes
-
-def calculate_correlations(assets_data):
-    """Calculate correlation matrix between different assets"""
-    # Get list of tickers
-    tickers = list(assets_data.keys())
-    # Create empty DataFrame for correlation matrix
-    corr_matrix = pd.DataFrame(index=tickers, columns=tickers)
-    
-    # Calculate returns for each asset
-    returns_data = {}
-    for ticker, data in assets_data.items():
-        if not data.empty and len(data) > 30:
-            returns_data[ticker] = data['Close'].pct_change().dropna()
-    
-    # Calculate correlation coefficients
-    for i, ticker1 in enumerate(tickers):
-        if ticker1 not in returns_data:
-            continue
-            
-        for j, ticker2 in enumerate(tickers):
-            if ticker2 not in returns_data:
-                continue
-                
-            # Get returns data
-            ret1 = returns_data[ticker1]
-            ret2 = returns_data[ticker2]
-            
-            # Align dates and calculate correlation
-            common_dates = ret1.index.intersection(ret2.index)
-            if len(common_dates) > 10:
-                try:
-                    aligned_ret1 = ret1.loc[common_dates].values
-                    aligned_ret2 = ret2.loc[common_dates].values
-                    
-                    # Filter out any NaN values
-                    mask = ~(np.isnan(aligned_ret1) | np.isnan(aligned_ret2))
-                    filtered_ret1 = aligned_ret1[mask]
-                    filtered_ret2 = aligned_ret2[mask]
-                    
-                    if len(filtered_ret1) > 10:  # Still enough data points after filtering
-                        corr = np.corrcoef(filtered_ret1, filtered_ret2)[0, 1]
-                        # Check if correlation is valid number
-                        if not np.isnan(corr) and not np.isinf(corr):
-                            corr_matrix.loc[ticker1, ticker2] = round(corr, 2)
-                        else:
-                            corr_matrix.loc[ticker1, ticker2] = 0.0  # Default to zero for invalid correlations
-                    else:
-                        corr_matrix.loc[ticker1, ticker2] = 0.0  # Not enough data points
-                except Exception as e:
-                    print(f"Error calculating correlation between {ticker1} and {ticker2}: {e}")
-                    corr_matrix.loc[ticker1, ticker2] = 0.0
-            else:
-                corr_matrix.loc[ticker1, ticker2] = 0.0  # Not enough common dates
-    
-    # Track correlation changes for key pairs
-    correlation_changes = track_correlation_changes(assets_data)
-    
-    return corr_matrix, correlation_changes
-
-# First define the add_forward_looking_indicators function before generate_market_insights
-def add_forward_looking_indicators(data=None):
-    """
-    Add forward-looking indicators to the analysis.
-    """
-    try:
-        forward_indicators = {}
-        
-        # Define the get_fomc_statements function inline
-        def get_fomc_statements():
-            # This would typically fetch from an API or database
-            # For now, return a placeholder with the most recent statement
-            return {
-                "latest_date": "2025-03-20",
-                "latest_statement_summary": "The Committee decided to maintain the target range for the federal funds rate at 4-1/4 to 4-1/2 percent. The Committee will continue to monitor incoming information for the economic outlook, including progress on lowering inflation to our 2 percent objective.",
-                "key_phrases": [
-                    "risks to achieving employment and inflation goals remain roughly in balance",
-                    "inflation has made progress toward our 2 percent objective",
-                    "economic activity has been expanding at a moderate pace",
-                    "job gains have remained solid"
-                ],
-                "policy_stance": "Neutral with a bias toward easing",
-                "next_meeting_date": "2025-04-30"
-            }
-        
-        # Get FOMC statements
-        fomc_data = get_fomc_statements()
-        forward_indicators["fomc_statements"] = fomc_data
-        
-        # Get market-implied rate expectations (would typically come from futures market)
-        forward_indicators["rate_expectations"] = {
-            "current_rate": 4.33,
-            "implied_3m_change": -0.25,
-            "implied_6m_change": -0.5,
-            "implied_12m_change": -0.75,
-            "market_probability_cut_next_meeting": 65.0,
-            "market_probability_hike_next_meeting": 5.0
-        }
-        
-        # Get PMI data if available (forward-looking business sentiment)
-        forward_indicators["pmi_data"] = {
-            "manufacturing_pmi": 48.5,  # Below 50 = contraction
-            "services_pmi": 52.1,      # Above 50 = expansion
-            "composite_pmi": 51.0,
-            "manufacturing_trend": "Contracting",
-            "services_trend": "Expanding",
-            "composite_trend": "Expanding Slowly"
-        }
-        
-        return forward_indicators
-    except Exception as e:
-        print(f"Error in add_forward_looking_indicators: {str(e)}")
-        # Return minimal structure in case of error
-        return {
-            "error": str(e),
-            "fomc_statements": {},
-            "rate_expectations": {},
-            "pmi_data": {}
-        }
-
-# Function to extract key insights
-def generate_market_insights(macro_summaries, market_summaries, correlation_data):
-    """Generate key insights from the data for LLM consumption"""
-    
-    # Unpack correlation data (matrix and changes)
-    correlation_matrix, correlation_changes = correlation_data
-    
-    # Get forward-looking indicators
-    forward_indicators = add_forward_looking_indicators()
-    
-    # Format the date
-    report_date = datetime.datetime.today().strftime("%Y-%m-%d")
-    
-    # Create key insights based on current data
-    insights = []
-    
-    # Insight 1: Overall market sentiment
-    sp500_data = next((item for item in market_summaries if item['ticker'] == '^GSPC'), None)
-    vix_data = next((item for item in market_summaries if item['ticker'] == '^VIX'), None)
-    
-    if sp500_data and vix_data:
-        sp500_trend = sp500_data.get('trend', 'Unknown')
-        vix_value = vix_data.get('current_price').get('^VIX', 0)
-        # Convert pandas objects to native types
-        if hasattr(vix_value, 'item'):
-            vix_value = vix_value.item()
-        
-        sentiment = "Neutral"
-        if sp500_trend == "Uptrend" and vix_value < 20:
-            sentiment = "Bullish"
-        elif sp500_trend == "Downtrend" and vix_value > 25:
-            sentiment = "Bearish"
-        elif sp500_trend == "Recent Bullish Crossover":
-            sentiment = "Cautiously Bullish"
-        elif sp500_trend == "Recent Bearish Crossover":
-            sentiment = "Cautiously Bearish"
-            
-        insights.append(f"Market Sentiment: {sentiment}")
-    
-    # Insight 2: Tech sector performance
-    tech_etf = next((item for item in market_summaries if item['ticker'] == 'XLK'), None)
-    if tech_etf and 'returns' in tech_etf:
-        weekly_return = tech_etf['returns'].get('weekly', {}).get('XLK', 0)
-        monthly_return = tech_etf['returns'].get('monthly', {}).get('XLK', 0)
-        yearly_return = tech_etf['returns'].get('yearly', {}).get('XLK', 0)
-        
-        # Convert pandas objects to native types
-        if hasattr(weekly_return, 'item'):
-            weekly_return = weekly_return.item()
-        if hasattr(monthly_return, 'item'):
-            monthly_return = monthly_return.item()
-        if hasattr(yearly_return, 'item'):
-            yearly_return = yearly_return.item()
-            
-        if 'trend' in tech_etf:
-            insights.append(f"Tech Sector: {tech_etf['trend']} (W: {weekly_return}%, M: {monthly_return}%, Y: {yearly_return}%)")
-    
-    # Insight 3: MAG 7 performance
-    mag7_tickers = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'TSLA', 'NVDA']
-    mag7_data = [item for item in market_summaries if item['ticker'] in mag7_tickers]
-    
-    if mag7_data:
-        # Calculate average monthly return for MAG 7
-        monthly_returns = []
-        for item in mag7_data:
-            if 'returns' in item and 'monthly' in item['returns']:
-                ticker = item['ticker']
-                monthly_return = item['returns']['monthly'].get(ticker)
-                if monthly_return is not None:
-                    # Convert pandas objects to native types
-                    if hasattr(monthly_return, 'item'):
-                        monthly_return = monthly_return.item()
-                    monthly_returns.append(monthly_return)
-        
-        if monthly_returns:
-            avg_monthly_return = sum(monthly_returns) / len(monthly_returns)
-            insights.append(f"MAG 7 Average Monthly Return: {round(avg_monthly_return, 2)}%")
-        
-        # Best and worst performers
-        if len(mag7_data) >= 2:
-            performance_list = []
-            for item in mag7_data:
-                if 'returns' in item and 'monthly' in item['returns']:
-                    ticker = item['ticker']
-                    monthly_return = item['returns']['monthly'].get(ticker)
-                    if monthly_return is not None:
-                        # Convert pandas objects to native types
-                        if hasattr(monthly_return, 'item'):
-                            monthly_return = monthly_return.item()
-                        performance_list.append((item['name'], monthly_return))
-            
-            if performance_list:
-                # Convert any pandas Series objects to native Python types for sorting
-                clean_performance_list = []
-                for name, val in performance_list:
-                    if hasattr(val, 'item'):  # Check if it's a pandas/numpy object
-                        clean_performance_list.append((name, val.item()))
-                    else:
-                        clean_performance_list.append((name, val))
-                
-                # Sort the cleaned list
-                clean_performance_list.sort(key=lambda x: x[1])
-                
-                worst_name, worst_return = clean_performance_list[0]
-                best_name, best_return = clean_performance_list[-1]
-                
-                insights.append(f"Best MAG 7: {best_name} ({best_return}% monthly)")
-                insights.append(f"Worst MAG 7: {worst_name} ({worst_return}% monthly)")
-    
-    # Insight 4: Key economic indicators
-    inflation = next((item for item in macro_summaries if item['name'] == 'Consumer Price Index (CPI)'), None)
-    interest_rate = next((item for item in macro_summaries if item['name'] == 'Federal Funds Rate'), None)
-    unemployment = next((item for item in macro_summaries if item['name'] == 'Unemployment Rate'), None)
-    
-    if inflation and 'changes' in inflation:
-        yoy_change = inflation['changes'].get('year_over_year_pct')
-        if yoy_change is not None:
-            # Convert pandas objects to native types
-            if hasattr(yoy_change, 'item'):
-                yoy_change = yoy_change.item()
-            insights.append(f"Inflation (CPI): {round(yoy_change, 1)}% year-over-year, Trend: {inflation['trend']}")
-    
-    if interest_rate and 'current_value' in interest_rate:
-        rate_val = interest_rate['current_value']
-        # Convert pandas objects to native types
-        if hasattr(rate_val, 'item'):
-            rate_val = rate_val.item()
-        insights.append(f"Federal Funds Rate: {rate_val}%, Trend: {interest_rate['trend']}")
-    
-    if unemployment and 'current_value' in unemployment:
-        unemp_val = unemployment['current_value']
-        # Convert pandas objects to native types
-        if hasattr(unemp_val, 'item'):
-            unemp_val = unemp_val.item()
-        insights.append(f"Unemployment Rate: {unemp_val}%, Trend: {unemployment['trend']}")
-    
-    # Insight 5: Credit Spreads (Leading Indicators)
-    baa_10y_spread = next((item for item in macro_summaries if item['name'] == 'Corporate Bond Spread'), None)
-    ted_spread = next((item for item in macro_summaries if item['name'] == 'TED Spread'), None)
-    
-    if baa_10y_spread and 'current_value' in baa_10y_spread:
-        spread_val = baa_10y_spread['current_value']
-        if hasattr(spread_val, 'item'):
-            spread_val = spread_val.item()
-        
-        # Interpret the spread (high spreads indicate market stress)
-        spread_status = "Normal"
-        if spread_val > 3.0:
-            spread_status = "Elevated (Warning)"
-        elif spread_val > 4.0:
-            spread_status = "High (Danger)"
-            
-        insights.append(f"Corporate Bond Spread: {round(spread_val, 2)}% ({spread_status}), Trend: {baa_10y_spread['trend']}")
-    
-    if ted_spread and 'current_value' in ted_spread:
-        ted_val = ted_spread['current_value']
-        if hasattr(ted_val, 'item'):
-            ted_val = ted_val.item()
-            
-        # Interpret the TED spread (high spreads indicate banking system stress)
-        ted_status = "Normal"
-        if ted_val > 0.5:
-            ted_status = "Elevated (Warning)"
-        elif ted_val > 1.0:
-            ted_status = "High (Danger)"
-            
-        insights.append(f"TED Spread: {round(ted_val, 2)}% ({ted_status}), Trend: {ted_spread['trend']}")
-    
-    # Insight 6: Liquidity Measures
-    bank_credit = next((item for item in macro_summaries if item['name'] == 'Bank Credit'), None)
-    excess_reserves = next((item for item in macro_summaries if item['name'] == 'Excess Reserves'), None)
-    
-    if bank_credit and 'changes' in bank_credit:
-        yoy_change = bank_credit['changes'].get('year_over_year_pct')
-        if yoy_change is not None:
-            if hasattr(yoy_change, 'item'):
-                yoy_change = yoy_change.item()
-                
-            # Interpret bank credit growth
-            credit_status = "Normal"
-            if yoy_change < 2.0:
-                credit_status = "Low (Restrictive)"
-            elif yoy_change > 10.0:
-                credit_status = "High (Expansionary)"
-                
-            insights.append(f"Bank Credit Growth: {round(yoy_change, 1)}% YoY ({credit_status}), Trend: {bank_credit['trend']}")
-    
-    if excess_reserves and 'current_value' in excess_reserves:
-        reserve_val = excess_reserves['current_value']
-        if hasattr(reserve_val, 'item'):
-            reserve_val = reserve_val.item()
-        reserve_val_billions = reserve_val / 1000  # Convert to billions for readability
-            
-        insights.append(f"Excess Reserves: ${round(reserve_val_billions, 1)} billion, Trend: {excess_reserves['trend']}")
-    
-    # Insight 7: Key correlation changes (divergences)
-    if correlation_changes:
-        # Add the most significant correlation changes to insights
-        significant_changes = [pair for pair in correlation_changes if abs(pair['correlation_change']) >= 0.15]
-        
-        if significant_changes:
-            # Add up to 3 most significant correlation changes
-            for i, change in enumerate(significant_changes[:3]):
-                pair_name = change['pair']
-                short_corr = change['short_term_corr']
-                change_val = change['correlation_change']
-                interpretation = change['interpretation']
-                
-                # Format the change with a sign
-                change_str = f"+{change_val}" if change_val > 0 else f"{change_val}"
-                
-                insights.append(f"Correlation Alert: {pair_name} ({change_str}, {interpretation})")
-    
-    # Insight 8: Crypto market
-    btc_data = next((item for item in market_summaries if item['ticker'] == 'BTC-USD'), None)
-    eth_data = next((item for item in market_summaries if item['ticker'] == 'ETH-USD'), None)
-    
-    if btc_data and eth_data and 'returns' in btc_data and 'returns' in eth_data:
-        btc_monthly = btc_data['returns'].get('monthly', {}).get('BTC-USD', 0)
-        eth_monthly = eth_data['returns'].get('monthly', {}).get('ETH-USD', 0)
-        btc_price = btc_data['current_price'].get('BTC-USD', 0)
-        eth_price = eth_data['current_price'].get('ETH-USD', 0)
-        
-        # Convert pandas objects to native types
-        if hasattr(btc_monthly, 'item'):
-            btc_monthly = btc_monthly.item()
-        if hasattr(eth_monthly, 'item'):
-            eth_monthly = eth_monthly.item()
-        if hasattr(btc_price, 'item'):
-            btc_price = btc_price.item()
-        if hasattr(eth_price, 'item'):
-            eth_price = eth_price.item()
-        
-        insights.append(f"BTC: ${round(btc_price)} ({btc_monthly}% monthly), ETH: ${round(eth_price)} ({eth_monthly}% monthly)")
-    
-    # Add new insights based on forward-looking indicators
-    
-    # Insight: Fed Policy & Expectations
-    fed_statements = forward_indicators.get('fomc_statements', {})
-    rate_expectations = forward_indicators.get('rate_expectations', {})
-    
-    if fed_statements:
-        latest_statement = fed_statements['latest_statement_summary']
-        insights.append(f"FOMC Stance: {latest_statement}")
-    
-    if rate_expectations:
-        next_meeting = rate_expectations.get('next_meeting_date')
-        if next_meeting:
-            insights.append(f"Market Rate Expectation: {next_meeting}")
-    
-    # Insight: PMI Data
-    pmi_data = forward_indicators.get('pmi_data', {})
-    
-    manufacturing_pmi = pmi_data.get('manufacturing_pmi')
-    services_pmi = pmi_data.get('services_pmi')
-    
-    if manufacturing_pmi and 'manufacturing_trend' in pmi_data:
-        pmi_status = pmi_data['manufacturing_trend']
-        insights.append(f"Manufacturing PMI: {round(manufacturing_pmi, 1)}% ({pmi_status}), Trend: {pmi_data['manufacturing_trend']}")
-    
-    if services_pmi and 'services_trend' in pmi_data:
-        pmi_status = pmi_data['services_trend']
-        insights.append(f"Services PMI: {round(services_pmi, 1)}% ({pmi_status}), Trend: {pmi_data['services_trend']}")
-    
-    # Create the report structure
-    report = {
-        "report_date": report_date,
-        "summary": "Daily Financial Market Report",
-        "key_insights": insights,
-        "macro_data": macro_summaries,
-        "market_data": market_summaries,
-        "correlations": correlation_matrix.fillna(0).to_dict(),  # Replace NaN with 0 before converting
-        "correlation_changes": correlation_changes,  # Add the correlation changes to the report
-        "forward_looking_indicators": forward_indicators  # Add the forward-looking indicators section
-    }
-    
-    return report
-
-# Main execution
-if __name__ == "__main__":
-    # Retrieve and process macroeconomic data
-    print("=== Retrieving and Summarizing Macroeconomic Indicators ===")
-    macro_summaries = []
-
-    for indicator, series_id in macro_indicators.items():
-        data = get_fred_data(series_id, start_date, end_date)
-        if not data.empty:
-            print(f"Processing {indicator} ({series_id}) - {len(data)} data points")
-            summary = summarize_macro_indicator(data, indicator, series_id)
-            if summary:
-                macro_summaries.append(summary)
-        else:
-            print(f"No data returned for {indicator} ({series_id})")
-    
-    # Retrieve and process market data (bulk, cached for correlations)
-    print("\n=== Retrieving and Summarizing Market Data ===")
     market_summaries = []
-
-    if is_minimal_mode():
-        print("Minimal mode: using weekly data over 3y and ETF proxies")
-        assets_map = minimal_assets
-        tickers = list(assets_map.values())
-        assets_data = get_yfinance_bulk(
-            tickers,
-            period=MINIMAL_PERIOD,
-            interval=MINIMAL_INTERVAL,
-            max_retries=7,
-            backoff_factor=2.0,
-        )
-        # Use weekly lookbacks for summaries
-        effective_lookbacks = weekly_lookbacks
-    else:
-        assets_map = key_assets
-        tickers = list(assets_map.values())
-        assets_data = get_yfinance_bulk(
-            tickers,
-            start_date=start_date,
-            end_date=end_date,
-            interval="1d",
-            max_retries=7,
-            backoff_factor=2.0,
-        )
-        effective_lookbacks = lookback_periods
-
     for name, ticker in assets_map.items():
-        data = assets_data.get(ticker, pd.DataFrame())
-        if not data.empty:
-            print(f"Processing {name} ({ticker}) - {len(data)} data points")
-            summary = create_market_summary(data, name, ticker, effective_lookbacks)
+        data = assets_data.get(ticker)
+        if data is not None and not data.empty:
+            logger.info("Processing %s (%s) — %d data points", name, ticker, len(data))
+            summary = create_market_summary(data, name, ticker, LOOKBACK_PERIODS)
             if summary:
                 market_summaries.append(summary)
         else:
-            print(f"No data returned for {name} ({ticker})")
+            logger.warning("No data returned for %s (%s)", name, ticker)
 
-    # Calculate correlations and track correlation changes
-    print("\n=== Calculating Asset Correlations and Tracking Changes ===")
+    # 3. Correlations
+    logger.info("=== Calculating Asset Correlations ===")
     correlation_data = calculate_correlations(assets_data)
-    
-    # Generate the daily report
-    print("\n=== Generating Daily Market Report ===")
-    daily_report = generate_market_insights(macro_summaries, market_summaries, correlation_data)
 
-    # Attach pivot signals in minimal mode
-    if is_minimal_mode():
-        try:
-            daily_report["pivot_signals"] = compute_pivot_signals(assets_data)
-        except Exception as e:
-            print(f"Error computing pivot signals: {e}")
-    
-    # Create a custom JSON encoder to handle pandas/numpy types
-    class CustomJSONEncoder(json.JSONEncoder):
-        def default(self, obj):
-            if isinstance(obj, (pd.DataFrame, pd.Series)):
-                return obj.fillna(0).to_dict()  # Replace NaN with 0 before converting
-            if isinstance(obj, np.ndarray):
-                return np.where(np.isnan(obj), 0, obj).tolist()  # Replace NaN with 0
-            if isinstance(obj, np.integer):
-                return int(obj)
-            if isinstance(obj, np.floating):
-                if np.isnan(obj) or np.isinf(obj):
-                    return 0.0  # Replace NaN/inf with 0
-                return float(obj)
-            if isinstance(obj, datetime.datetime):
-                return obj.strftime("%Y-%m-%d %H:%M:%S")
-            if isinstance(obj, datetime.date):
-                return obj.strftime("%Y-%m-%d")
-            if pd.isna(obj):
-                return 0  # Replace NaN with 0
-            return super(CustomJSONEncoder, self).default(obj)
-    
-    # Save the report to JSON file using the custom encoder
-    report_filename = f"data/daily_market_report_{datetime.datetime.today().strftime('%Y-%m-%d')}.json"
-    with open(report_filename, 'w') as f:
-        json.dump(daily_report, f, indent=2, cls=CustomJSONEncoder)
-    
-    print(f"\nDaily report saved to {report_filename}")
-    print("This report is optimized for LLM consumption with aggregated data instead of raw time series.")
-
-# Add a new function to fetch and process FOMC statements
-def get_fomc_statements(days_back=60):
-    """
-    Fetch recent FOMC statements and extract key themes
-    """
-    from datetime import datetime, timedelta
-    
+    # 4. CFTC Commitment of Traders data
+    logger.info("=== Fetching CFTC COT Positioning Data ===")
+    cot_data = None
     try:
-        # Calculate date range
-        end_date = datetime.now()
-        start_date = end_date - timedelta(days=days_back)
-        
-        # Format dates for the URL
-        start_str = start_date.strftime("%m/%d/%Y")
-        end_str = end_date.strftime("%m/%d/%Y")
-        
-        # Define key terms to search for in statements
-        hawkish_terms = [
-            "inflation remains elevated", 
-            "restrictive stance", 
-            "higher rates", 
-            "upside risks", 
-            "further tightening",
-            "price stability",
-            "persistent inflation"
-        ]
-        
-        dovish_terms = [
-            "softening labor market", 
-            "moderate pace", 
-            "progress", 
-            "disinflation", 
-            "appropriate to slow",
-            "balanced approach",
-            "downside risks",
-            "achieved substantial progress"
-        ]
-        
-        # The Fed Board's FOMC calendar page has all statements
-        url = f"https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
-        
-        response = requests.get(url)
-        soup = BeautifulSoup(response.text, 'html.parser')
-        
-        # Find FOMC statement links
-        statement_links = []
-        for link in soup.find_all('a', href=True):
-            if "fomcpresconf" in link['href'] or "monetary" in link['href'] and "statement" in link.text.lower():
-                statement_links.append({
-                    'date': link.find_previous('div', class_='fomc-meeting__date').text.strip() if link.find_previous('div', class_='fomc-meeting__date') else "Unknown Date",
-                    'url': "https://www.federalreserve.gov" + link['href'] if not link['href'].startswith('http') else link['href'],
-                    'title': link.text
-                })
-        
-        # Get the most recent statement
-        recent_statements = statement_links[:2]  # Get the two most recent statements
-        
-        statement_analysis = []
-        
-        for statement_info in recent_statements:
-            try:
-                statement_response = requests.get(statement_info['url'])
-                statement_soup = BeautifulSoup(statement_response.text, 'html.parser')
-                
-                # The main content is typically in a div with class 'col-xs-12 col-sm-8 col-md-8'
-                content_div = statement_soup.find('div', class_='col-xs-12 col-sm-8 col-md-8')
-                if not content_div:
-                    content_div = statement_soup  # Use the whole soup if we can't find the specific div
-                
-                paragraphs = content_div.find_all('p')
-                statement_text = ' '.join([p.text for p in paragraphs])
-                
-                # Count hawkish and dovish terms
-                hawkish_count = sum(statement_text.lower().count(term.lower()) for term in hawkish_terms)
-                dovish_count = sum(statement_text.lower().count(term.lower()) for term in dovish_terms)
-                
-                # Determine sentiment
-                if hawkish_count > dovish_count:
-                    sentiment = "Hawkish"
-                elif dovish_count > hawkish_count:
-                    sentiment = "Dovish"
-                else:
-                    sentiment = "Neutral"
-                
-                # Extract key rate decision if present
-                rate_decision = "No clear rate decision mentioned"
-                rate_patterns = [
-                    r"raise the target range for the federal funds rate to (\d+(?:\.\d+)?)(?: to|-) (\d+(?:\.\d+)?)",
-                    r"maintain the target range for the federal funds rate at (\d+(?:\.\d+)?)(?: to|-) (\d+(?:\.\d+)?)",
-                    r"lower the target range for the federal funds rate to (\d+(?:\.\d+)?)(?: to|-) (\d+(?:\.\d+)?)"
-                ]
-                
-                for pattern in rate_patterns:
-                    match = re.search(pattern, statement_text, re.IGNORECASE)
-                    if match:
-                        lower_bound = match.group(1)
-                        upper_bound = match.group(2)
-                        if "raise" in pattern:
-                            action = "raised"
-                        elif "lower" in pattern:
-                            action = "lowered"
-                        else:
-                            action = "maintained"
-                        rate_decision = f"Fed {action} rates to {lower_bound}% - {upper_bound}%"
-                        break
-                
-                # Extract future guidance
-                guidance = "No clear forward guidance"
-                guidance_patterns = [
-                    r"(committee will continue to|anticipates that ongoing|expects that some additional|judges that we can proceed carefully)",
-                    r"(remains highly attentive to|is attentive to|closely monitoring|will be data dependent)"
-                ]
-                
-                for pattern in guidance_patterns:
-                    match = re.search(pattern, statement_text, re.IGNORECASE)
-                    if match:
-                        context_start = max(0, match.start() - 100)
-                        context_end = min(len(statement_text), match.end() + 150)
-                        guidance = statement_text[context_start:context_end].strip()
-                        # Clean up the guidance text
-                        guidance = re.sub(r'\s+', ' ', guidance)
-                        break
-                
-                statement_analysis.append({
-                    "date": statement_info['date'],
-                    "sentiment": sentiment,
-                    "hawkish_terms": hawkish_count,
-                    "dovish_terms": dovish_count,
-                    "rate_decision": rate_decision,
-                    "forward_guidance": guidance[:150] + "..." if len(guidance) > 150 else guidance
-                })
-                
-            except Exception as e:
-                print(f"Error processing FOMC statement {statement_info['url']}: {e}")
-        
-        return statement_analysis
-    
-    except Exception as e:
-        print(f"Error fetching FOMC statements: {e}")
-        return []
+        cot_data = fetch_cot_positioning()
+        if cot_data:
+            logger.info("COT data: %d contracts processed", len(cot_data))
+        else:
+            logger.warning("No COT data returned")
+    except Exception as exc:
+        logger.error("Error fetching COT data: %s", exc)
 
-# Add a function to get market-implied rate expectations
-def get_rate_expectations():
-    """
-    Extract market-implied rate expectations from Fed Funds futures and Eurodollar futures
-    """
-    import pandas as pd
-    import numpy as np
-    import yfinance as yf
-    
+    # 5. Crypto sentiment (CoinGecko + Fear & Greed — no API key needed)
+    logger.info("=== Fetching Crypto Sentiment Data ===")
+    crypto_sentiment = None
     try:
-        # Get Fed Funds futures data (30-day Federal Funds Futures)
-        ff1 = get_yfinance_data("ZQ=F", period="1mo")  # Front-month Fed Funds future
-        ff3 = get_yfinance_data("^IRX", period="1mo")  # 3-month Treasury yield as proxy
-        
-        # Calculate implied rates from futures prices
-        if not ff1.empty:
-            # Fed Funds futures pricing implies rate as: 100 - price
-            latest_ff1_price = ff1['Close'].iloc[-1]
-            ff1_implied_rate = round(100 - latest_ff1_price, 2)
+        crypto_sentiment = fetch_crypto_sentiment()
+        if crypto_sentiment:
+            logger.info("Crypto sentiment data retrieved")
         else:
-            ff1_implied_rate = None
-            
-        if not ff3.empty:
-            # Use 3-month Treasury as proxy for 3-month ahead expectations
-            ff3_implied_rate = round(ff3['Close'].iloc[-1], 2)
+            logger.warning("No crypto sentiment data returned")
+    except Exception as exc:
+        logger.error("Error fetching crypto sentiment: %s", exc)
+
+    # 6. FMP valuation data (optional — requires API key)
+    valuations = None
+    if FMP_API_KEY:
+        logger.info("=== Fetching FMP Valuation Data ===")
+        try:
+            fmp_tickers = FMP_TICKERS_MINIMAL if MINIMAL_MODE else FMP_TICKERS_FULL
+            valuations = fetch_valuations(fmp_tickers)
+            if valuations:
+                logger.info("FMP data: %d tickers processed", len(valuations))
+            else:
+                logger.warning("No FMP data returned")
+        except Exception as exc:
+            logger.error("Error fetching FMP data: %s", exc)
+    else:
+        logger.info("FMP_API_KEY not set, skipping valuation data")
+
+    # 7. Crypto derivatives (optional — requires API key)
+    crypto_derivatives = None
+    if COINALYZE_API_KEY:
+        logger.info("=== Fetching Crypto Derivatives Data ===")
+        try:
+            crypto_derivatives = fetch_crypto_derivatives()
+            if crypto_derivatives:
+                logger.info("Crypto derivatives data: %d assets", len(crypto_derivatives))
+            else:
+                logger.warning("No crypto derivatives data returned")
+        except Exception as exc:
+            logger.error("Error fetching crypto derivatives: %s", exc)
+    else:
+        logger.info("COINALYZE_API_KEY not set, skipping crypto derivatives")
+
+    # 7b. Optional yfinance quant payload (options/fundamentals)
+    yfinance_quant_data = None
+    if QUANT_INCLUDE_YF_OPTIONS:
+        logger.info("=== Fetching yfinance Quant Metadata (options/fundamentals) ===")
+        try:
+            yf_tickers = sorted(
+                {
+                    t.upper()
+                    for t in list(assets_map.values()) + QUANT_OPTIONS_TICKERS
+                    if t and t.isalpha() and t.lower() != t
+                }
+            )
+            yfinance_quant_data = fetch_yfinance_quant_data(
+                yf_tickers,
+                options_expiries_limit=QUANT_OPTIONS_EXPIRIES_LIMIT,
+            )
+            logger.info("yfinance quant payload: %d tickers", len(yfinance_quant_data or {}))
+        except Exception as exc:
+            logger.error("Error fetching yfinance quant metadata: %s", exc)
+
+    # 8. Insights & report
+    logger.info("=== Generating Daily Market Report ===")
+    report = generate_market_insights(
+        macro_summaries,
+        market_summaries,
+        correlation_data,
+        cot_data=cot_data,
+        crypto_sentiment=crypto_sentiment,
+        valuations=valuations,
+        crypto_derivatives=crypto_derivatives,
+    )
+
+    # 9. Pivot signals (minimal mode)
+    if MINIMAL_MODE:
+        try:
+            report["pivot_signals"] = compute_pivot_signals(assets_data)
+        except Exception as exc:
+            logger.error("Error computing pivot signals: %s", exc)
+
+    # 10. Intermarket ratios
+    logger.info("=== Computing Intermarket Ratios ===")
+    try:
+        ratios, ratio_insights = calculate_intermarket_ratios(
+            assets_data, minimal_mode=MINIMAL_MODE
+        )
+        if ratios:
+            report["intermarket_ratios"] = ratios
+            if ratio_insights:
+                report["key_insights"].extend(ratio_insights)
+            logger.info("Intermarket ratios: %d computed", len(ratios))
         else:
-            ff3_implied_rate = None
-            
-        # Get current Fed Funds rate for comparison
+            logger.warning("No intermarket ratios computed")
+    except Exception as exc:
+        logger.error("Error computing intermarket ratios: %s", exc)
+
+    # 11. Report delta (compare against previous report)
+    logger.info("=== Computing Report Delta ===")
+    try:
+        delta = compute_report_delta(report, DATA_DIR)
+        if delta:
+            report["report_delta"] = delta
+            sig_count = delta.get("total_significant_changes", 0)
+            if sig_count > 0:
+                report["key_insights"].insert(
+                    0,
+                    f"Delta vs {delta['previous_report_date']}: "
+                    f"{sig_count} significant change(s) detected"
+                )
+            logger.info("Report delta computed: %d significant changes", sig_count)
+        else:
+            logger.info("No previous report for delta comparison")
+    except Exception as exc:
+        logger.error("Error computing report delta: %s", exc)
+
+    # 11b. Quant research dataset (big JSON payload)
+    if QUANT_DUMP_ENABLE:
+        logger.info("=== Building Quant Research Dataset ===")
         try:
-            current_rate_data = get_fred_data("FEDFUNDS", start_date, end_date)
-            current_rate = round(current_rate_data.iloc[-1]['FEDFUNDS'], 2)
-        except:
-            current_rate = None
-            
-        # Calculate market expectations
-        rate_expectations = {
-            "current_fed_funds_rate": current_rate,
-            "next_meeting_implied_rate": ff1_implied_rate,
-            "three_month_implied_rate": ff3_implied_rate,
-            "expected_change_next": None if (current_rate is None or ff1_implied_rate is None) else round(ff1_implied_rate - current_rate, 2),
-            "expected_change_three_month": None if (current_rate is None or ff3_implied_rate is None) else round(ff3_implied_rate - current_rate, 2)
-        }
-        
-        # Add trend interpretation
-        if rate_expectations["expected_change_next"] is not None:
-            if rate_expectations["expected_change_next"] > 0.10:
-                rate_expectations["next_meeting_expectation"] = "Rate hike expected"
-            elif rate_expectations["expected_change_next"] < -0.10:
-                rate_expectations["next_meeting_expectation"] = "Rate cut expected"
-            else:
-                rate_expectations["next_meeting_expectation"] = "No change expected"
-                
-        if rate_expectations["expected_change_three_month"] is not None:
-            if rate_expectations["expected_change_three_month"] > 0.25:
-                rate_expectations["three_month_expectation"] = "Rate hikes expected"
-            elif rate_expectations["expected_change_three_month"] < -0.25:
-                rate_expectations["three_month_expectation"] = "Rate cuts expected"
-            else:
-                rate_expectations["three_month_expectation"] = "Stable rates expected"
-        
-        return rate_expectations
-        
-    except Exception as e:
-        print(f"Error getting rate expectations: {e}")
-        return {}
+            quant_dataset = build_quant_research_dataset(
+                assets_map=assets_map,
+                assets_data=assets_data,
+                macro_summaries=macro_summaries,
+                macro_histories=macro_histories,
+                yfinance_quant_data=yfinance_quant_data,
+                include_price_history=QUANT_INCLUDE_PRICE_HISTORY,
+                include_macro_history=QUANT_INCLUDE_MACRO_HISTORY,
+            )
+            report["quant_research_dataset"] = quant_dataset
+            qa_issue_count = (
+                quant_dataset.get("data_quality", {}).get("issue_count", 0)
+                if isinstance(quant_dataset, dict)
+                else 0
+            )
+            if QUANT_STRICT_QA and qa_issue_count > 0:
+                raise RuntimeError(
+                    f"Quant strict QA failed: {qa_issue_count} asset(s) have data-quality issues"
+                )
+        except Exception as exc:
+            logger.error("Error building quant research dataset: %s", exc)
 
-# Add function to get dot plot data if available
-def get_dot_plot_summary():
-    """
-    Summarize the latest Fed dot plot projections
-    Note: This uses hardcoded recent data since the dot plot is released quarterly
-    and requires manual extraction from PDFs
-    """
-    # Most recent dot plot data (would be updated manually quarterly)
-    # Format: [year, median_projection]
-    latest_dot_plot_date = "March 2023"  # Update this when new dot plots are released
-    dot_plot_data = [
-        {"year": "2023", "median_rate": 5.1, "range_low": 5.0, "range_high": 5.5},
-        {"year": "2024", "median_rate": 4.3, "range_low": 3.75, "range_high": 4.75},
-        {"year": "2025", "median_rate": 3.1, "range_low": 2.75, "range_high": 3.75},
-        {"year": "Longer run", "median_rate": 2.5, "range_low": 2.25, "range_high": 2.75}
-    ]
-    
-    return {
-        "date": latest_dot_plot_date,
-        "projections": dot_plot_data,
-        "summary": "Fed projections indicate a moderately hawkish stance with higher rates through 2023-2024, followed by easing in 2025 toward the longer-run neutral rate"
-    }
+    # 12. Write JSON
+    report_path = os.path.join(
+        DATA_DIR,
+        f"daily_market_report_{datetime.datetime.today().strftime('%Y-%m-%d')}.json",
+    )
+    with open(report_path, "w") as f:
+        json.dump(report, f, indent=2, cls=CustomJSONEncoder)
 
-# Compute simple pivot signals for long-horizon investing with quick pivots
-def compute_pivot_signals(assets_data: dict) -> dict:
-    """
-    Expects weekly bars when minimal mode is enabled. Uses 40-week MA and simple momentum.
-    Returns a dict with signals and brief explanations.
-    """
-    def latest(series):
-        try:
-            return float(series.dropna().iloc[-1])
-        except Exception:
-            return None
+    logger.info("Daily report saved to %s", report_path)
 
-    def ma(series, window):
-        try:
-            s = series.dropna().rolling(window=window).mean()
-            return float(s.iloc[-1]) if len(s) >= window else None
-        except Exception:
-            return None
 
-    def pct_change(series, periods):
-        try:
-            s = series.dropna()
-            if len(s) <= periods:
-                return None
-            return float((s.iloc[-1] / s.iloc[-(periods+1)] - 1) * 100)
-        except Exception:
-            return None
-
-    get = lambda t: assets_data.get(t)
-
-    out = {"signals": [], "metrics": {}}
-
-    spy = get("SPY")
-    hyg = get("HYG")
-    iwm = get("IWM")
-    qqq = get("QQQ")
-    uup = get("UUP")
-    gld = get("GLD")
-
-    # SPY 40w trend
-    if spy is not None and not spy.empty:
-        spy_close = spy["Close"]
-        spy_ma40 = ma(spy_close, 40)
-        spy_last = latest(spy_close)
-        risk_on = spy_last is not None and spy_ma40 is not None and spy_last > spy_ma40
-        out["metrics"].update({"SPY_last": spy_last, "SPY_MA40": spy_ma40})
-        out["signals"].append({
-            "name": "Risk-On (SPY > 40w MA)",
-            "active": bool(risk_on),
-            "detail": f"SPY {round(spy_last,2) if spy_last else 'NA'} vs MA40 {round(spy_ma40,2) if spy_ma40 else 'NA'}"
-        })
-
-    # HYG momentum (12w)
-    if hyg is not None and not hyg.empty:
-        hyg_mom12 = pct_change(hyg["Close"], 12)
-        hyg_up = hyg_mom12 is not None and hyg_mom12 > 0
-        out["metrics"]["HYG_12w_mom_pct"] = hyg_mom12
-        out["signals"].append({
-            "name": "Credit Momentum (HYG 12w)",
-            "active": bool(hyg_up),
-            "detail": f"{round(hyg_mom12,2)}%" if hyg_mom12 is not None else "NA"
-        })
-
-    # IWM confirmation
-    if iwm is not None and not iwm.empty:
-        iwm_close = iwm["Close"]
-        iwm_ma40 = ma(iwm_close, 40)
-        iwm_last = latest(iwm_close)
-        breadth_ok = iwm_last is not None and iwm_ma40 is not None and iwm_last > iwm_ma40
-        out["metrics"].update({"IWM_last": iwm_last, "IWM_MA40": iwm_ma40})
-        out["signals"].append({
-            "name": "Breadth Confirmation (IWM > 40w MA)",
-            "active": bool(breadth_ok),
-            "detail": f"IWM {round(iwm_last,2) if iwm_last else 'NA'} vs MA40 {round(iwm_ma40,2) if iwm_ma40 else 'NA'}"
-        })
-
-    # Dollar headwind
-    if uup is not None and not uup.empty and spy is not None and not spy.empty:
-        uup_close = uup["Close"]
-        uup_ma40 = ma(uup_close, 40)
-        uup_last = latest(uup_close)
-        dollar_headwind = uup_last is not None and uup_ma40 is not None and uup_last > uup_ma40
-        out["metrics"].update({"UUP_last": uup_last, "UUP_MA40": uup_ma40})
-        out["signals"].append({
-            "name": "Dollar Headwind (UUP > 40w MA)",
-            "active": bool(dollar_headwind),
-            "detail": f"UUP {round(uup_last,2) if uup_last else 'NA'} vs MA40 {round(uup_ma40,2) if uup_ma40 else 'NA'}"
-        })
-
-    # Defensive regime: GLD up + SPY down
-    if gld is not None and not gld.empty and spy is not None and not spy.empty:
-        gld_up = latest(gld["Close"]) is not None and ma(gld["Close"], 40) is not None and latest(gld["Close"]) > ma(gld["Close"], 40)
-        spy_down = latest(spy["Close"]) is not None and ma(spy["Close"], 40) is not None and latest(spy["Close"]) < ma(spy["Close"], 40)
-        out["signals"].append({
-            "name": "Defensive Regime (GLD up, SPY down)",
-            "active": bool(gld_up and spy_down),
-            "detail": "GLD above MA40 while SPY below MA40"
-        })
-
-    # Growth tilt: QQQ relative to SPY (12w momentum)
-    if qqq is not None and not qqq.empty and spy is not None and not spy.empty:
-        qqq_12 = pct_change(qqq["Close"], 12)
-        spy_12 = pct_change(spy["Close"], 12)
-        growth_tilt = (qqq_12 is not None and spy_12 is not None and qqq_12 > spy_12)
-        out["metrics"].update({"QQQ_12w": qqq_12, "SPY_12w": spy_12})
-        out["signals"].append({
-            "name": "Growth Tilt (QQQ > SPY 12w)",
-            "active": bool(growth_tilt),
-            "detail": f"QQQ {round(qqq_12,2) if qqq_12 is not None else 'NA'}% vs SPY {round(spy_12,2) if spy_12 is not None else 'NA'}%"
-        })
-
-    return out
+if __name__ == "__main__":
+    main()

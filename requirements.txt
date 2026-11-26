@@ -1,0 +1,6 @@
+pandas
+numpy
+fredapi
+requests
+python-dotenv
+yfinance

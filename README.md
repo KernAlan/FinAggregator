@@ -12,6 +12,8 @@ Instead of ingesting millions of data points from raw time series, this tool cre
 - **Market Data**: Aggregates pricing and performance data for major indices, sectors, and individual stocks
 - **Technical Indicators**: Calculates and summarizes key technical indicators (MA, RSI, MACD)
 - **Correlation Analysis**: Identifies relationships between different market assets
+- **Quant Research Dataset**: Emits a large `quant_research_dataset` JSON block with price history, return panel, feature snapshots, regime tags, and data quality diagnostics
+- **Options/Fundamentals Snapshot (optional)**: Pulls yfinance options-chain aggregates and quote fundamentals for quant context
 - **On-Chain Metrics**: Retrieves and analyzes blockchain data for cryptocurrencies
 - **Focus Areas**: Special emphasis on tech stocks (MAG 7), AI-related companies, and cryptocurrencies
 - **LLM Optimization**: All data is transformed into a concise, structured format ideal for language model processing
@@ -40,7 +42,7 @@ The report generates insights like:
 
 1. **Setup**: Ensure you have the required dependencies:
    ```
-   pip install fredapi pandas yfinance numpy requests
+   pip install fredapi pandas yfinance numpy requests python-dotenv
    ```
 
 2. **API Key**: Replace the FRED API key in the script with your own key from [FRED API](https://fred.stlouisfed.org/docs/api/api_key.html)
@@ -50,7 +52,19 @@ The report generates insights like:
    python run.py
    ```
 
-4. **LLM Integration**: Import the generated JSON file in your LLM pipeline for financial analysis
+4. **AI hardware scenario model**: simulate GPU/CPU/storage demand under AI bull cases and compare modeled earnings power with current market caps:
+   ```
+   python simulate_ai_hardware.py
+   ```
+   Edit `config/ai_hardware_scenarios.json` to change accelerator spend, ASPs, supplier share, CPU attach rates, storage attach rates, margins, and valuation multiples. The script writes a dated CSV to `data/ai_hardware_scenarios_YYYY-MM-DD.csv`.
+
+5. **Quant JSON controls** (optional): set in `.env`
+   - `QUANT_DUMP_ENABLE=1`
+   - `QUANT_INCLUDE_PRICE_HISTORY=1`
+   - `QUANT_INCLUDE_MACRO_HISTORY=1`
+   - `QUANT_INCLUDE_YF_OPTIONS=1`
+
+6. **LLM Integration**: Import the generated JSON file in your LLM pipeline for financial analysis
 
 ## Data Sources
 

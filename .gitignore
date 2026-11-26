@@ -3,6 +3,7 @@
 .env.local
 .env.production
 .env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -18,8 +19,10 @@ venv.bak/
 
 # Data files
 data/
-*.json
 *.csv
+
+# Cache
+cache/
 
 # IDE
 .vscode/
@@ -31,3 +34,6 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+
+# Stray file from a mistyped Windows command
+nul
